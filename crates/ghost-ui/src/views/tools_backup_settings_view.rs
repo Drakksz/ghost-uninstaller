@@ -1,0 +1,378 @@
+use crate::app::{BgEvent, GhostApp};
+use crate::icons::{self, IconKind};
+use crate::theme::{self, palette, CONTROL_HEIGHT};
+use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, StrokeKind, Ui};
+use egui_extras::{Column, TableBuilder};
+use ghost_core::models::{format_bytes, ScanMode};
+use ghost_core::system_tools;
+
+pub fn show_tools(app: &mut GhostApp, ui: &mut Ui) {
+    let tr = app.tr();
+    let mut launch_idx: Option<usize> = None;
+
+    // Win11 Category Filter Pills (centered, localized)
+    theme::win11_toolbar_frame().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for &cat in &["All", "Diagnostics", "System", "Storage", "Security", "Recovery", "Hardware", "Network", "Shell"] {
+                let active = app.tools_category_filter == cat;
+                let btn = egui::Button::new(
+                    RichText::new(tr.tool_cat(cat))
+                        .size(12.0)
+                        .color(if active { Color32::WHITE } else { palette::TEXT_SECONDARY }),
+                )
+                .fill(if active { palette::ACCENT_WINE } else { palette::BG_ELEVATED })
+                .stroke(Stroke::new(
+                    1.0,
+                    if active { palette::ACCENT_WINE_BRIGHT } else { palette::BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(14));
+                if ui.add(btn).clicked() {
+                    app.tools_category_filter = cat.to_string();
+                }
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    let filtered: Vec<usize> = app
+        .windows_tools
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| app.tools_category_filter == "All" || t.category == app.tools_category_filter)
+        .map(|(i, _)| i)
+        .collect();
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        let avail_w = ui.available_width().max(320.0);
+        let spacing = 12.0;
+        let cols = ((avail_w + spacing) / 320.0).floor().clamp(1.0, 4.0) as usize;
+        let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor().max(240.0);
+        let card_h = 132.0;
+
+        for row_chunk in filtered.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = spacing;
+                for &idx in row_chunk {
+                    let tool = &app.windows_tools[idx];
+                    let icon_kind = icons::tool_icon_kind(tool.id);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(card_w, card_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            Frame::new()
+                                .fill(palette::BG_SURFACE)
+                                .stroke(Stroke::new(1.0, palette::BORDER_SUBTLE))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(14))
+                                .show(ui, |ui| {
+                                    ui.set_min_size(egui::vec2(card_w - 28.0, card_h - 28.0));
+                                    ui.set_max_size(egui::vec2(card_w - 28.0, card_h - 28.0));
+
+                                    // Top Row: Vector Win11 Icon Tile + Localized Tool Name & Category
+                                    ui.horizontal(|ui| {
+                                        let (icon_rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+                                        let p = ui.painter();
+                                        p.rect_filled(icon_rect, CornerRadius::same(8), Color32::from_rgb(46, 18, 34));
+                                        p.rect_stroke(
+                                            icon_rect,
+                                            CornerRadius::same(8),
+                                            Stroke::new(1.0, Color32::from_rgb(138, 32, 66)),
+                                            StrokeKind::Inside,
+                                        );
+                                        icons::paint_icon_in_rect(p, icon_rect.shrink(8.0), icon_kind, palette::ACCENT_WINE_SOFT);
+
+                                        ui.add_space(4.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(tr.tool_name(tool.id)).strong().size(13.5).color(Color32::WHITE));
+                                            ui.label(RichText::new(tr.tool_cat(tool.category)).size(11.0).color(palette::ACCENT_VIOLET_SOFT));
+                                        });
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(tr.tool_desc(tool.id))
+                                                .color(palette::TEXT_SECONDARY)
+                                                .size(11.8),
+                                        )
+                                        .wrap(),
+                                    );
+
+                                    ui.with_layout(Layout::bottom_up(Align::RIGHT), |ui| {
+                                        if theme::primary_icon_button(ui, IconKind::ExternalLink, tr.btn_launch()).clicked() {
+                                            launch_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                        },
+                    );
+                }
+            });
+            ui.add_space(spacing);
+        }
+    });
+
+    if let Some(i) = launch_idx {
+        let (_, msg) = system_tools::launch_windows_tool(&app.windows_tools[i]);
+        app.status_text = msg;
+    }
+}
+
+pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
+    let tr = app.tr();
+
+    theme::win11_toolbar_frame().show(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), CONTROL_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(tr.backups_heading()).strong().size(14.0));
+                if theme::primary_icon_button(ui, IconKind::Restore, tr.btn_new_restore_point()).clicked() {
+                    app.busy = true;
+                    app.status_text = tr.status_creating_restore_point().into();
+                    let tx = app.tx.clone();
+                    let store = app.store.clone();
+                    std::thread::spawn(move || {
+                        let (_, msg) = system_tools::create_restore_point(
+                            &store,
+                            &format!("Ghost Manual Restore Point ({})", chrono::Local::now().format("%Y-%m-%d %H:%M")),
+                        );
+                        let _ = tx.send(BgEvent::SimpleToast(msg));
+                    });
+                }
+                if theme::violet_icon_button(ui, IconKind::Plus, tr.btn_backup_hklm()).clicked() {
+                    app.busy = true;
+                    app.status_text = tr.status_exporting_hklm().into();
+                    let tx = app.tx.clone();
+                    let store = app.store.clone();
+                    std::thread::spawn(move || {
+                        let (_, _, msg) = system_tools::export_registry_backup(
+                            &store,
+                            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                            "Full_HKLM_Uninstall_Branch",
+                        );
+                        let _ = tx.send(BgEvent::SimpleToast(msg));
+                    });
+                }
+                if theme::secondary_button(ui, tr.btn_restore_selected()).clicked() {
+                    if let Some(idx) = app.selected_backup_idx {
+                        if let Some(rec) = app.backups.get(idx).cloned() {
+                            if rec.kind == "RegistryBackup" {
+                                let (_, msg) = system_tools::restore_registry_backup(&rec);
+                                app.status_text = msg;
+                            }
+                        }
+                    }
+                }
+                if theme::danger_button(ui, tr.btn_delete_selected()).clicked() {
+                    if let Some(idx) = app.selected_backup_idx {
+                        if let Some(rec) = app.backups.get(idx).cloned() {
+                            system_tools::delete_backup(&app.store, &rec);
+                            app.backups = app.store.load_backups();
+                            app.selected_backup_idx = None;
+                            app.status_text = tr.deleted_backup(&rec.description);
+                        }
+                    }
+                }
+            },
+        );
+    });
+
+    ui.add_space(6.0);
+    let half_h = (ui.available_height() * 0.42).max(140.0);
+
+    theme::card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+        ui.push_id("backups_tbl", |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(half_h)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::initial(135.0))
+                .column(Column::initial(145.0))
+                .column(Column::initial(220.0))
+                .column(Column::initial(85.0))
+                .column(Column::remainder().at_least(200.0))
+                .sense(egui::Sense::click())
+                .header(26.0, |mut h| {
+                    for t in [
+                        tr.col_created(),
+                        tr.col_kind(),
+                        tr.col_description(),
+                        tr.col_size(),
+                        tr.col_backup_file(),
+                    ] {
+                        h.col(|ui| {
+                            ui.label(RichText::new(t).strong().color(palette::TEXT_SECONDARY).size(12.0));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(27.0, app.backups.len(), |mut row| {
+                        let idx = row.index();
+                        row.set_selected(app.selected_backup_idx == Some(idx));
+                        let b = &app.backups[idx];
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(b.created_utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        });
+                        row.col(|ui| { ui.label(RichText::new(tr.backup_kind_label(&b.kind)).color(palette::ACCENT_WINE_SOFT)); });
+                        row.col(|ui| { ui.add(egui::Label::new(&b.description).truncate()); });
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(if b.size_bytes > 0 { format_bytes(b.size_bytes) } else { "—".into() })
+                                    .color(palette::TEXT_SECONDARY),
+                            );
+                        });
+                        row.col(|ui| { ui.add(egui::Label::new(RichText::new(&b.file_path).color(palette::TEXT_MUTED)).truncate()); });
+                        if row.response().clicked() {
+                            app.selected_backup_idx = Some(idx);
+                        }
+                    });
+                });
+        });
+    });
+
+    ui.add_space(10.0);
+    theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+        ui.label(RichText::new(tr.history_heading()).strong().size(14.5));
+        if theme::secondary_button(ui, tr.btn_clear_history()).clicked() {
+            app.store.clear_history();
+            app.history.clear();
+            app.status_text = tr.history_cleared().into();
+        }
+    });
+    ui.add_space(6.0);
+
+    theme::card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+        ui.push_id("history_tbl", |ui| {
+            TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .cell_layout(Layout::left_to_right(Align::Center))
+                .column(Column::initial(135.0))
+                .column(Column::initial(135.0))
+                .column(Column::initial(200.0))
+                .column(Column::initial(65.0))
+                .column(Column::initial(85.0))
+                .column(Column::remainder().at_least(200.0))
+                .header(26.0, |mut h| {
+                    for t in [
+                        tr.col_timestamp(),
+                        tr.col_action(),
+                        tr.col_program(),
+                        tr.col_items(),
+                        tr.col_freed(),
+                        tr.col_notes(),
+                    ] {
+                        h.col(|ui| {
+                            ui.label(RichText::new(t).strong().color(palette::TEXT_SECONDARY).size(12.0));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(27.0, app.history.len(), |mut row| {
+                        let h = &app.history[row.index()];
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(h.timestamp_utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                                    .color(palette::TEXT_MUTED),
+                            );
+                        });
+                        row.col(|ui| { ui.label(RichText::new(&h.action_type).color(palette::ACCENT_VIOLET_SOFT)); });
+                        row.col(|ui| { ui.add(egui::Label::new(&h.program_name).truncate()); });
+                        row.col(|ui| { ui.label(h.leftovers_removed.to_string()); });
+                        row.col(|ui| {
+                            ui.label(
+                                RichText::new(if h.bytes_freed > 0 { format_bytes(h.bytes_freed) } else { "—".into() })
+                                    .color(palette::SUCCESS),
+                            );
+                        });
+                        row.col(|ui| { ui.add(egui::Label::new(RichText::new(&h.notes).color(palette::TEXT_SECONDARY)).truncate()); });
+                    });
+                });
+        });
+    });
+}
+
+pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
+    let tr = app.tr();
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        theme::card_frame().show(ui, |ui| {
+            ui.set_max_width(740.0);
+            ui.label(RichText::new(tr.settings_heading()).size(17.0).strong().color(palette::ACCENT_WINE_SOFT));
+            ui.add_space(12.0);
+
+            // Language row (EN | PT-BR)
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                ui.label(RichText::new(tr.language_label()).color(palette::TEXT_SECONDARY));
+                if theme::language_switcher(ui, &mut app.settings.language) {
+                    let _ = app.store.save_settings(&app.settings);
+                    app.status_text = app.tr().status_language_changed().into();
+                }
+                ui.label(RichText::new(tr.language_hint()).size(11.5).color(palette::TEXT_MUTED));
+            });
+
+            ui.add_space(12.0);
+            ui.label(RichText::new(tr.portable_dir_label()).color(palette::TEXT_SECONDARY));
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                let mut dir_str = app.store.root_dir.to_string_lossy().to_string();
+                ui.add_enabled(
+                    false,
+                    egui::TextEdit::singleline(&mut dir_str)
+                        .desired_width(480.0)
+                        .min_size(egui::vec2(480.0, CONTROL_HEIGHT))
+                        .vertical_align(Align::Center),
+                );
+                if theme::icon_button(ui, IconKind::Folder, tr.open_folder(), None).clicked() {
+                    system_tools::open_in_explorer(&app.store.root_dir.to_string_lossy(), false);
+                }
+            });
+            ui.add_space(12.0);
+
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                ui.label(RichText::new(tr.default_scan_mode_label()).color(palette::TEXT_SECONDARY));
+                egui::ComboBox::from_id_salt("default_scan_mode")
+                    .selected_text(tr.scan_mode(app.settings.default_scan_mode))
+                    .show_ui(ui, |ui| {
+                        for m in [ScanMode::Safe, ScanMode::Moderate, ScanMode::Advanced] {
+                            ui.selectable_value(&mut app.settings.default_scan_mode, m, tr.scan_mode(m));
+                        }
+                    });
+            });
+            ui.add_space(10.0);
+
+            theme::fluent_checkbox(ui, &mut app.settings.send_leftovers_to_recycle_bin, tr.chk_recycle_bin_default());
+            theme::fluent_checkbox(ui, &mut app.settings.create_registry_backup_before_uninstall, tr.chk_auto_reg_backup());
+            theme::fluent_checkbox(ui, &mut app.settings.create_restore_point_before_uninstall, tr.chk_auto_restore_point());
+            theme::fluent_checkbox(ui, &mut app.settings.shell_context_menu_enabled, tr.chk_shell_context_menu());
+
+            ui.add_space(14.0);
+            if theme::primary_icon_button(ui, IconKind::Check, tr.btn_save_settings()).clicked() {
+                let exe = std::env::current_exe()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let (shell_ok, shell_msg) = system_tools::set_shell_context_menu(app.settings.shell_context_menu_enabled, &exe);
+                if !shell_ok {
+                    app.status_text = shell_msg;
+                } else {
+                    app.settings.custom_junk_patterns = app
+                        .junk_patterns_input
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    match app.store.save_settings(&app.settings) {
+                        Ok(()) => app.status_text = tr.settings_saved(&shell_msg),
+                        Err(e) => app.status_text = tr.save_failed(&e),
+                    }
+                }
+            }
+        });
+    });
+}

@@ -1,0 +1,45 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod i18n;
+mod icons;
+mod theme;
+mod views;
+
+use eframe::egui;
+use std::sync::Arc;
+
+pub const WINDOW_TITLE: &str = "Ghost Uninstaller";
+pub const GHOST_ICON_RGBA: &[u8] = include_bytes!("../assets/ghost_icon_64.rgba");
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    let icon = Arc::new(egui::IconData {
+        rgba: GHOST_ICON_RGBA.to_vec(),
+        width: 64,
+        height: 64,
+    });
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_icon(icon)
+        .with_inner_size([1360.0, 840.0])
+        .with_min_inner_size([1040.0, 660.0])
+        .with_drag_and_drop(true);
+
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        WINDOW_TITLE,
+        options,
+        Box::new(move |cc| {
+            theme::install_windows_fonts(&cc.egui_ctx);
+            theme::apply_obsidian_theme(&cc.egui_ctx);
+            Ok(Box::new(app::GhostApp::new(args)))
+        }),
+    )
+}

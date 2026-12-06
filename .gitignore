@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+GhostData/
+*.reg
+*.tracelog.json
+.DS_Store
+Thumbs.db

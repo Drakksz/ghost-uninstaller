@@ -1,0 +1,104 @@
+# AGENTS.md — Ghost Uninstaller Engineering & Self-Audit Playbook
+
+This document defines the architecture, Windows 11 Obsidian/Wine-Red design rules, safety invariants, and mandatory self-audit checklist for agents and contributors working on **Ghost Uninstaller**.
+
+---
+
+## 1. Repository Layout
+
+```text
+ghost-uninstaller/
+├── Cargo.toml                 # Workspace (ghost-core + ghost-ui only; no CLI binary)
+├── AGENTS.md                  # Self-audit rules, invariants & architecture guide
+├── README.md                  # GitHub documentation (EN & PT-BR overview)
+├── LICENSE                    # MIT License
+└── crates/
+    ├── ghost-core/            # Pure Rust + Win32 FFI engine (zero GUI dependencies)
+    │   ├── src/
+    │   │   ├── models.rs      # Data structures, AppSettings, Language (En / PtBr)
+    │   │   ├── win32.rs       # DWM Win11 chrome, HICON->RGBA extractor, Restart Manager, Recycle Bin, Hunter Mode, UAC
+    │   │   ├── store.rs       # Portable GhostData/ JSON persistence (settings, history, traces, backups)
+    │   │   ├── programs.rs    # Win32/MSI uninstall enumeration (deduplicated), launcher, HTML/CSV export
+    │   │   ├── leftovers.rs   # Safe/Moderate/Advanced leftover scanner + strict Windows safelists
+    │   │   ├── winapps.rs     # Appx (UWP/MSIX) package enumerator & remover
+    │   │   ├── extensions.rs  # Chromium & Firefox extension scanner & remover
+    │   │   ├── tracer.rs      # User-mode pre/post snapshot + notify ReadDirectoryChangesW installation tracer
+    │   │   ├── autorun.rs     # HKCU/HKLM/WOW6432 Run/RunOnce + Startup folders + StartupApproved
+    │   │   ├── junk.rs        # Temp, CrashDumps, Shader/Update/Thumbnail cache cleaner
+    │   │   ├── tracks.rs      # Windows MRU/WER/DNS/Clipboard/Recycle, Browser caches, MS Office MRU
+    │   │   ├── shredder.rs    # 1-pass Zero / DoD 3-pass / DoD 7-pass shredder + Free-Space Evidence Remover
+    │   │   └── system_tools.rs# .reg backup/restore, Restore Point, HKCU Explorer Context Menu, 18 Windows Tools
+    │   └── tests/core_tests.rs# Isolated tempfile unit test suite (never mutates host registry/apps)
+    └── ghost-ui/              # Native Windows 11 Obsidian Dark desktop app (eframe / egui)
+        ├── assets/            # ghost.ico (16–256px PE icon), ghost_icon_64.rgba, ghost_256.png
+        ├── build.rs           # Embeds ghost.ico and PE version metadata via winresource
+        └── src/
+            ├── main.rs        # Entrypoint, ViewportBuilder + embedded icon + native Segoe UI font loader
+            ├── theme.rs       # Win11 Fluent Obsidian + Wine Red + Violet design tokens & custom widgets
+            ├── icons.rs       # 100% vector egui::Painter icon library (ZERO missing-glyph Unicode tofu boxes)
+            ├── i18n.rs        # Complete EN & PT-BR localization catalog
+            ├── app.rs         # GhostApp state machine, async mpsc workers, icon cache, Win11 sidebar & modals
+            └── views/         # Modular per-feature views (programs, apps/ext, tracer/autorun, cleaners, shredder, tools, leftover modal, hunter HUD)
+```
+
+---
+
+## 2. Hard Invariants & Safety Rules
+
+1. **Zero Proprietary Code or Assets**: Clean-room MIT Rust implementation only. Never bundle proprietary icons, strings, binaries, or trace databases.
+2. **Strict System Safelists & Revo-Grade Precision (`crates/ghost-core/src/leftovers.rs`)**:
+   - Always reject `C:\`, `C:\Windows`, `System32`, root `Program Files` / `ProgramData` / `AppData` / `UserProfile`, and the application's own folder.
+   - Always reject `HKLM\SOFTWARE\Microsoft*`, `HKCU\SOFTWARE\Microsoft*`, `HKLM\SOFTWARE\WOW6432Node\Microsoft*`, `HKLM\SYSTEM\CurrentControlSet\Control*`, `HKLM\SOFTWARE\Classes\CLSID*`, `DXImageTransform.*`, and `HKLM\SOFTWARE\Policies*`.
+   - **Never emit bare `publisher` as a standalone search token** — publisher names are used solely as parent containers (`SOFTWARE\<Publisher>\<Product>`, `AppData\<Publisher>\<Product>`) so uninstalling e.g. `Gemini` (publisher `Google`) NEVER targets `Google Chrome` or `C:\Program Files (x86)\Google`.
+   - **Multi-product vendor roots (`MULTI_PRODUCT_VENDORS`)** (`google`, `microsoft`, `adobe`, `steam`, `riot games`, `chrome`, etc.) and **peer-app collision folders** (folders owned by or parent of any other installed program in `ScanContext::other_installed_programs`) are strictly shielded from deletion.
+   - **Browser Web Apps (PWAs)** (`chrome_proxy.exe` / `msedge_proxy.exe` / `--uninstall-app-id=`) only scan their dedicated Chromium `Web Applications\_crx_<id>` directory and matching shortcuts — never the host browser folder.
+   - Keep generic words (`light`, `client`, `server`, `game`, `pro`, `otc`, etc.) in `STOP_WORDS` and enforce whole-word boundary matching in `Moderate` mode (`Advanced` substring hits start unchecked with `ConfidenceLevel::Low`).
+3. **No Duplicate Installed Programs (`crates/ghost-core/src/programs.rs`)**:
+   - **Never** scan `HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` with both `KEY_WOW64_64KEY` and `KEY_WOW64_32KEY` — `HKCU\...\Uninstall` is NOT WOW64-redirected on Windows, so scanning both duplicates every per-user app.
+   - Only scan: `HKLM` 64-bit, `HKLM` 32-bit (`WOW6432Node`), and `HKCU` 64-bit, plus semantic deduplication on `(normalized display_name, version, normalized uninstall_string)`.
+4. **Destructive Safety**:
+   - Every uninstall, leftover deletion, track cleanup, shred, and free-space wipe must go through an explicit confirmation modal.
+   - Default to Windows Recycle Bin and automatic `.reg` backup before registry cleanup.
+   - Evidence Remover must keep at least a 256 MB free-space reserve and always clean temporary wipe files on completion or cancel.
+5. **Isolated Testing Only**:
+   - Automated tests must run in `tempfile::TempDir` sandboxes and never modify real installed programs, user files, or host registry entries.
+
+---
+
+## 3. Windows 11 UI / UX Standards
+
+1. **Zero Tofu Boxes (`□`)**:
+   - Never rely on arbitrary Unicode emojis or symbols (`▲`, `▼`, `✓`, `🗑`, `🔍`, `⌖`, `⊞`, `⛨`, etc.) that `egui` fonts cannot render.
+   - Load Windows native `Segoe UI` (`C:\Windows\Fonts\segoeui.ttf`) as the primary UI font and draw all icons, chevrons, checkmarks, and glyphs with crisp vector geometry in `crates/ghost-ui/src/icons.rs`.
+2. **Obsidian + Wine Red + Violet Fluent Palette**:
+   - Canvas `#09090E`, Sidebar `#0F0F16`, Surface `#151520`, Elevated `#1D1C2A`, Borders `#2B2538`.
+   - Primary accent: **Wine Red** (`#A4183A`, bright `#CD224C`, soft highlight `#F47294`).
+   - Secondary accent: **Spectral Violet** (`#8B5CF6`, soft `#A78BFA`).
+   - Native Win11 DWM attributes (`DWMWA_USE_IMMERSIVE_DARK_MODE`, `DWMWA_CAPTION_COLOR`, `DWMWA_BORDER_COLOR`, `DWMWA_WINDOW_CORNER_PREFERENCE`).
+3. **Alignment & Responsiveness**:
+   - **NEVER** call bare `ui.with_layout(Layout::left_to_right(Align::Center), ...)` inside an unbounded vertical container (`CentralPanel`, `ScrollArea`, `card_frame`, `Window`): in `egui`, that allocates 100% of remaining vertical height and centers one row in an empty void. Always use `theme::aligned_row(ui, height, |ui| ...)` (fixed-height `allocate_ui_with_layout`)!
+   - Toolbar/filter rows must use `theme::aligned_row(ui, CONTROL_HEIGHT, ...)` with uniform `30px` widget heights so Search, ComboBoxes, and Toggles sit on one centered axis.
+   - Card grids (e.g., Windows Tools, Program Icon Grid) must explicitly allocate vertical card columns (`Layout::top_down`) inside chunked horizontal rows — never put cards directly inside `horizontal_wrapped`.
+   - Modals (e.g., 3-Step Uninstall Wizard, Leftover Scanner, Confirmation Dialogs) must use `theme::modal_motion_progress` + `theme::paint_modal_scrim` + `theme::paint_modal_accent_bar` for silky 210ms Win11 Fluent cubic ease-out entrance motion, clamp width & height to `ctx.screen_rect().shrink(32.0)`, and explicitly set `ui.set_min_width(...)` + `TableBuilder::auto_shrink([false, false])` inside modal frames so tables fill 100% of modal width with zero dead gaps.
+4. **5-Tier Program Icon Resolution (`crates/ghost-core/src/win32.rs`)**:
+   - Resolve `DisplayIcon` (including relative paths like `logo.ico` joined with `InstallLocation` and deferring uninstaller icons like `Steam\uninstall.exe` until primary `.exe`s are checked) -> MSI `ProductIcon` via packed GUID (supporting extensionless ICO headers like `NodeIcon` via `LoadImageW`) -> scored binary/ICO discovery (`bin\x64`, `Binaries\Win64`, Squirrel `app-*` + `app.ico`, embedded-icon verification) -> Start Menu `.lnk` index fallback -> last-resort uninstaller binary.
+4. **Full-Cell Clickable Sort Headers**:
+   - Every table header cell must allocate the full available header cell rect with `Sense::click()` so clicking anywhere in the column header (including empty space) toggles sort immediately.
+5. **Full Bilingual Parity (`EN` / `PT-BR`)**:
+   - Every user-visible string in `ghost-ui` must come from `crates/ghost-ui/src/i18n.rs`. Never hardcode untranslated UI strings in views.
+
+---
+
+## 4. Mandatory Self-Audit Checklist (Before Every Release)
+
+Run through this checklist after every substantial change:
+
+- [ ] **No CLI residue**: Workspace contains only `ghost-core` and `ghost-ui`.
+- [ ] **Zero tofu glyphs**: Search `crates/ghost-ui/src/` for disallowed Unicode icon/emoji literals outside `icons.rs` — all UI icons use `icons::paint_icon`.
+- [ ] **Duplicate check**: Verify `programs::get_installed_programs` returns zero duplicate `(display_name, version)` entries on the host machine.
+- [ ] **Real app icons**: Confirm `win32::extract_program_icon_rgba` resolves `.exe`, `.ico`, and subfolder game binaries cleanly with valid alpha.
+- [ ] **Header sort UX**: Clicking empty space inside any column header sorts immediately and shows a painted vector chevron (no `□`).
+- [ ] **Filter bar alignment**: All filter controls share one vertical center axis and uniform height.
+- [ ] **Modal bounds**: Leftover Scanner & confirmation dialogs stay 100% inside viewport at `1040x660` and `1360x840`.
+- [ ] **Bilingual coverage**: Toggle `EN` <-> `PT-BR` in top bar and verify every tab, ribbon button, column header, filter, modal, and tool updates immediately.
+- [ ] **Clean compile & tests**: `cargo test --workspace` passes 100% with 0 warnings; `cargo build --workspace --release` produces a clean stripped PE binary with embedded `ghost.ico` verified by `inspect_pe_resources`.

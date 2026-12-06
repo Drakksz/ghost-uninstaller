@@ -1,0 +1,782 @@
+use ghost_core::junk::{matches_any_wildcard, wildcard_match};
+use ghost_core::leftovers::{
+    extract_pwa_app_id, extract_search_tokens, is_browser_web_app, is_protected_folder_path,
+    is_protected_registry_path, is_vendor_root_folder, is_vendor_root_reg_path, matches_any_token,
+    parse_registry_path, scan_leftovers_with_context, ScanContext,
+};
+use ghost_core::models::{
+    format_bytes, AppSettings, InstalledProgram, Language, ScanMode, ShredAlgorithm,
+    UninstallHistoryEntry,
+};
+use ghost_core::programs::{
+    classify_program, deduplicate_programs, export_programs, get_installed_programs,
+    split_command_line,
+};
+use ghost_core::shredder::{shred_paths, shred_single_file};
+use ghost_core::store::AppDataStore;
+use ghost_core::system_tools::windows_tools_catalog;
+use ghost_core::tracer::{begin_trace, finalize_trace};
+use ghost_core::win32::{
+    build_start_menu_shortcut_index, expand_env_vars, extract_program_icon_for_app,
+    extract_program_icon_rgba, pack_msi_guid, resolve_display_icon_path,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+#[test]
+fn test_format_bytes() {
+    assert_eq!(format_bytes(0), "0 B");
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(1024), "1.00 KB");
+    assert_eq!(format_bytes(1024 * 1024 * 5), "5.00 MB");
+}
+
+#[test]
+fn test_extract_tokens_filters_stopwords_versions_and_bare_publisher() {
+    let tokens = extract_search_tokens(
+        "PhantomApp Pro 4.2.1 (64-bit)",
+        Some("PhantomCorp Inc"),
+        Some(r"C:\Program Files\PhantomSuite"),
+    );
+    assert!(tokens.iter().any(|t| t.eq_ignore_ascii_case("PhantomApp")));
+    assert!(tokens.iter().any(|t| t.eq_ignore_ascii_case("PhantomSuite")));
+    // Revo precision rule: bare publisher MUST NOT leak as standalone search token
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("PhantomCorp")));
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("pro")));
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("4.2.1")));
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("64-bit")));
+}
+
+#[test]
+fn test_protected_safelists_block_windows_and_roots() {
+    assert!(is_protected_folder_path(Path::new(r"C:\"), &[]));
+    assert!(is_protected_folder_path(Path::new(r"C:\Windows"), &[]));
+    assert!(is_protected_folder_path(Path::new(r"C:\Windows\System32"), &[]));
+    assert!(is_protected_folder_path(Path::new(r"C:\CustomGuard\Sub"), &[r"C:\CustomGuard".into()]));
+
+    assert!(is_protected_registry_path(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion", &[]));
+    assert!(is_protected_registry_path(r"HKCU\SOFTWARE\Microsoft\Lighting", &[]));
+    assert!(is_protected_registry_path(r"HKLM\SOFTWARE\Classes\DXImageTransform.Microsoft.Light", &[]));
+    assert!(!is_protected_registry_path(r"HKCU\SOFTWARE\PhantomApp", &[]));
+
+    // Generic word "Light" must not leak as standalone search token
+    let baiak_tokens = extract_search_tokens("Baiak Light Otc", None, None);
+    assert!(!baiak_tokens.iter().any(|t| t.eq_ignore_ascii_case("light")));
+    assert!(baiak_tokens.iter().any(|t| t.eq_ignore_ascii_case("baiak")));
+}
+
+#[test]
+fn test_win32_icon_extraction_on_system_exe() {
+    let icon = ghost_core::win32::extract_program_icon_rgba(r"C:\Windows\regedit.exe,0", "", "");
+    assert!(icon.is_some());
+    let (w, h, rgba) = icon.unwrap();
+    assert!(w >= 16 && h >= 16);
+    assert_eq!(rgba.len(), (w * h * 4) as usize);
+    assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+}
+
+#[test]
+fn test_split_command_line_variants() {
+    let (exe, args) = split_command_line(r#""C:\Program Files\Demo App\unins000.exe" /VERYSILENT"#);
+    assert_eq!(exe, r"C:\Program Files\Demo App\unins000.exe");
+    assert_eq!(args, "/VERYSILENT");
+
+    let (exe2, args2) = split_command_line(r"C:\Program Files\Tool\remove.exe -q");
+    assert_eq!(exe2, r"C:\Program Files\Tool\remove.exe");
+    assert_eq!(args2, "-q");
+
+    let (exe3, args3) = split_command_line("MsiExec.exe /I{1234-ABCD}");
+    assert_eq!(exe3, "MsiExec.exe");
+    assert_eq!(args3, "/I{1234-ABCD}");
+}
+
+#[test]
+fn test_wildcard_and_token_matching() {
+    assert!(wildcard_match("crash_01.dmp", "*.dmp"));
+    assert!(wildcard_match("thumbcache_256.db", "thumbcache_*.db"));
+    assert!(!wildcard_match("report.pdf", "*.tmp"));
+    assert!(matches_any_wildcard("old.bak", &["*.tmp".into(), "*.bak".into()]));
+
+    let tokens = vec!["ObsidianApp".into()];
+    assert!(matches_any_token("ObsidianApp", &tokens, true));
+    assert!(matches_any_token("ObsidianApp-Cache", &tokens, true));
+    assert!(!matches_any_token("ObsidianAppData", &tokens, true));
+    assert!(matches_any_token("ObsidianAppData", &tokens, false));
+    assert!(!matches_any_token("RandomTool", &tokens, false));
+}
+
+#[test]
+fn test_parse_registry_path() {
+    let parsed = parse_registry_path(r"HKCU\SOFTWARE\GhostTest");
+    assert!(parsed.is_some());
+    let (_, sub) = parsed.unwrap();
+    assert_eq!(sub, r"SOFTWARE\GhostTest");
+    assert!(parse_registry_path("INVALID_PATH").is_none());
+}
+
+#[test]
+fn test_program_classification_and_exports() {
+    assert_eq!(classify_program("Steam", "Valve", ""), "Games");
+    assert_eq!(classify_program("Visual Studio Code", "Microsoft", ""), "Development");
+    assert_eq!(classify_program("VLC Media Player", "VideoLAN", ""), "Multimedia");
+
+    let sample = vec![InstalledProgram {
+        id: "demo".into(),
+        display_name: "Ghost Demo, App".into(),
+        publisher: "Ghost Lab".into(),
+        version: "1.0.0".into(),
+        install_date: Some("2026-12-06".into()),
+        install_location: r"C:\Apps\GhostDemo".into(),
+        uninstall_string: String::new(),
+        quiet_uninstall_string: String::new(),
+        display_icon: String::new(),
+        estimated_size_kb: 2048,
+        registry_key_path: r"HKCU\SOFTWARE\GhostDemo".into(),
+        registry_hive: "HKCU".into(),
+        is_64bit: true,
+        is_system_component: false,
+        is_update: false,
+        category: "Utilities".into(),
+        is_traced: false,
+        selected: false,
+    }];
+
+    let csv = export_programs(&sample, "csv").unwrap();
+    assert!(csv.contains("\"Ghost Demo, App\""));
+    let html = export_programs(&sample, "html").unwrap();
+    assert!(html.contains("#090B10"));
+    let json = export_programs(&sample, "json").unwrap();
+    assert!(json.contains("Ghost Demo, App"));
+}
+
+#[test]
+fn test_portable_store_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let store = AppDataStore::new(Some(dir.path().to_path_buf()));
+
+    let settings = AppSettings {
+        send_leftovers_to_recycle_bin: false,
+        ..Default::default()
+    };
+    store.save_settings(&settings).unwrap();
+    let loaded = store.load_settings();
+    assert!(!loaded.send_leftovers_to_recycle_bin);
+
+    store.append_history(UninstallHistoryEntry {
+        id: "h1".into(),
+        timestamp_utc: chrono::Utc::now(),
+        program_name: "DemoApp".into(),
+        publisher: "Acme".into(),
+        action_type: "Uninstall".into(),
+        leftovers_removed: 4,
+        bytes_freed: 4096,
+        notes: "Clean".into(),
+    });
+    assert_eq!(store.load_history().len(), 1);
+    store.clear_history();
+    assert!(store.load_history().is_empty());
+}
+
+#[test]
+fn test_shredder_destroys_files_and_blocks_windows_folder() {
+    let dir = TempDir::new().unwrap();
+    for (idx, algo) in [
+        ShredAlgorithm::SingleZero,
+        ShredAlgorithm::DoD3Pass,
+        ShredAlgorithm::DoD7Pass,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let p = dir.path().join(format!("secret_{idx}.dat"));
+        fs::write(&p, vec![0xAB; 4096]).unwrap();
+        let bytes = shred_single_file(&p, algo).unwrap();
+        assert_eq!(bytes, 4096);
+        assert!(!p.exists());
+    }
+
+    // Must refuse protected system folder
+    let res = shred_paths(&[Path::new(r"C:\Windows").to_path_buf()], ShredAlgorithm::SingleZero, None, |_, _| {});
+    assert!(!res.success);
+    assert_eq!(res.items_failed, 1);
+}
+
+#[test]
+fn test_user_mode_installation_tracer_detects_new_folder() {
+    let sandbox = TempDir::new().unwrap();
+    let watch_root = sandbox.path().join("FakeProgramFiles");
+    let data_root = sandbox.path().join("GhostData");
+    fs::create_dir_all(&watch_root).unwrap();
+
+    let store = AppDataStore::new(Some(data_root));
+    let session = begin_trace("TestApp", r"C:\fake\setup.exe", Some(vec![watch_root.clone()]));
+
+    let created_dir = watch_root.join("TestAppInstalled");
+    fs::create_dir_all(&created_dir).unwrap();
+    let created_file = created_dir.join("app.exe");
+    fs::write(&created_file, b"MZ-test").unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let log = finalize_trace(&store, session).unwrap();
+
+    assert_eq!(log.program_name, "TestApp");
+    assert!(log.added_folders.iter().any(|f| f.contains("TestAppInstalled")));
+    assert_eq!(store.load_all_traces().len(), 1);
+    assert!(store.delete_trace(&log.id));
+    assert!(store.load_all_traces().is_empty());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_test_program(
+    id: &str,
+    display_name: &str,
+    version: &str,
+    publisher: &str,
+    install_location: &str,
+    uninstall_string: &str,
+    display_icon: &str,
+    estimated_size_kb: u64,
+    hive: &str,
+    is_64bit: bool,
+) -> InstalledProgram {
+    InstalledProgram {
+        id: id.into(),
+        display_name: display_name.into(),
+        publisher: publisher.into(),
+        version: version.into(),
+        install_date: None,
+        install_location: install_location.into(),
+        uninstall_string: uninstall_string.into(),
+        quiet_uninstall_string: String::new(),
+        display_icon: display_icon.into(),
+        estimated_size_kb,
+        registry_key_path: format!(r"{hive}\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{id}"),
+        registry_hive: hive.into(),
+        is_64bit,
+        is_system_component: false,
+        is_update: false,
+        category: "Other".into(),
+        is_traced: false,
+        selected: false,
+    }
+}
+
+#[test]
+fn test_deduplicate_programs_collapses_duplicates_and_keeps_richer_metadata() {
+    let hkcu_sparse = make_test_program(
+        "lol-hkcu-x86",
+        "League of Legends",
+        "14.23",
+        "Riot Games",
+        "",
+        r#""C:\Riot Games\uninstall.exe""#,
+        "",
+        0,
+        "HKCU",
+        false,
+    );
+    let hklm_rich = make_test_program(
+        "lol-hklm-x64",
+        "League  of   Legends",
+        "14.23",
+        "Riot Games",
+        r"C:\Riot Games\League of Legends",
+        r#""C:\Riot Games\uninstall.exe""#,
+        r"C:\Riot Games\League of Legends\LeagueClient.exe,0",
+        24_000_000,
+        "HKLM",
+        true,
+    );
+    // Same normalized name + same uninstall string, one missing version, one missing icon
+    let ollama_no_ver = make_test_program(
+        "ollama-1",
+        "Ollama",
+        "",
+        "Ollama",
+        r"C:\Users\Test\AppData\Local\Programs\Ollama",
+        r#""C:\Users\Test\AppData\Local\Programs\Ollama\unins000.exe" /SILENT"#,
+        r"C:\Users\Test\AppData\Local\Programs\Ollama\ollama.exe,0",
+        0,
+        "HKCU",
+        true,
+    );
+    let ollama_with_ver = make_test_program(
+        "ollama-2",
+        "ollama",
+        "0.5.7",
+        "Ollama",
+        r"C:\Users\Test\AppData\Local\Programs\Ollama",
+        r"C:\Users\Test\AppData\Local\Programs\Ollama\unins000.exe /silent",
+        "",
+        512_000,
+        "HKLM",
+        true,
+    );
+    // Distinct version with distinct uninstaller must remain separate
+    let python_311 = make_test_program(
+        "py311",
+        "Python",
+        "3.11.9",
+        "Python Software Foundation",
+        r"C:\Python311",
+        r"C:\Python311\uninstall.exe",
+        "",
+        120_000,
+        "HKLM",
+        true,
+    );
+    let python_312 = make_test_program(
+        "py312",
+        "Python",
+        "3.12.6",
+        "Python Software Foundation",
+        r"C:\Python312",
+        r"C:\Python312\uninstall.exe",
+        "",
+        130_000,
+        "HKLM",
+        true,
+    );
+
+    let deduped = deduplicate_programs(vec![
+        hkcu_sparse,
+        hklm_rich,
+        ollama_no_ver,
+        ollama_with_ver,
+        python_311,
+        python_312,
+    ]);
+
+    assert_eq!(deduped.len(), 4);
+
+    let lol = deduped
+        .iter()
+        .find(|p| p.display_name.to_lowercase().contains("league"))
+        .expect("League of Legends should be retained");
+    assert!(lol.is_64bit);
+    assert_eq!(lol.install_location, r"C:\Riot Games\League of Legends");
+    assert_eq!(lol.estimated_size_kb, 24_000_000);
+    assert!(!lol.display_icon.is_empty());
+
+    let ollama = deduped
+        .iter()
+        .find(|p| p.display_name.eq_ignore_ascii_case("ollama"))
+        .expect("Ollama should be collapsed to one record");
+    assert_eq!(ollama.version, "0.5.7");
+    assert_eq!(ollama.estimated_size_kb, 512_000);
+    assert!(!ollama.display_icon.is_empty());
+}
+
+#[test]
+fn test_app_settings_deserializes_legacy_json_without_language() {
+    let legacy_json = r#"{
+        "portable_mode": true,
+        "create_restore_point_before_uninstall": true,
+        "create_registry_backup_before_uninstall": false,
+        "default_scan_mode": "Advanced",
+        "send_leftovers_to_recycle_bin": false,
+        "show_system_components": true,
+        "show_system_updates": false,
+        "shell_context_menu_enabled": false,
+        "custom_excluded_folders": ["C:\\KeepMe"],
+        "custom_excluded_registry_paths": [],
+        "custom_junk_patterns": ["*.tmp"],
+        "custom_program_groups": {}
+    }"#;
+
+    let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy settings.json must deserialize");
+    assert_eq!(parsed.language, Language::En);
+    assert_eq!(parsed.default_scan_mode, ScanMode::Advanced);
+    assert!(!parsed.send_leftovers_to_recycle_bin);
+    assert!(parsed.create_restore_point_before_uninstall);
+    assert_eq!(parsed.custom_excluded_folders, vec![r"C:\KeepMe".to_string()]);
+
+    let dir = TempDir::new().unwrap();
+    let store = AppDataStore::new(Some(dir.path().to_path_buf()));
+    let mut pt_settings = parsed;
+    pt_settings.language = Language::PtBr;
+    store.save_settings(&pt_settings).unwrap();
+    let reloaded = store.load_settings();
+    assert_eq!(reloaded.language, Language::PtBr);
+}
+
+#[test]
+fn test_live_installed_programs_has_zero_duplicates() {
+    let dir = TempDir::new().unwrap();
+    let store = AppDataStore::new(Some(dir.path().to_path_buf()));
+    let programs = get_installed_programs(&store, false, false);
+
+    let mut exact_seen = HashSet::new();
+    let mut name_ver_seen = HashSet::new();
+
+    for p in &programs {
+        let exact_key = (
+            p.display_name.to_lowercase(),
+            p.version.to_lowercase(),
+            p.publisher.to_lowercase(),
+            p.estimated_size_kb,
+        );
+        assert!(
+            exact_seen.insert(exact_key.clone()),
+            "Duplicate exact program entry detected: {:?} ({})",
+            exact_key,
+            p.registry_key_path
+        );
+
+        let nv_key = (
+            p.display_name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
+            p.version.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(),
+        );
+        assert!(
+            name_ver_seen.insert(nv_key.clone()),
+            "Duplicate (display_name, version) program entry detected: {:?} ({})",
+            nv_key,
+            p.registry_key_path
+        );
+    }
+}
+
+#[test]
+fn test_expand_env_vars_multiple_and_unicode_safe() {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let expanded_multi = expand_env_vars(r"%WINDIR%\a\%windir%\b");
+    assert_eq!(expanded_multi, format!(r"{windir}\a\{windir}\b"));
+
+    let with_unknown_and_pct = expand_env_vars(r"100% %GHOST_UNSET_VAR_XYZ% %WINDIR%\regedit.exe");
+    assert_eq!(
+        with_unknown_and_pct,
+        format!(r"100% %GHOST_UNSET_VAR_XYZ% {windir}\regedit.exe")
+    );
+
+    // Non-ASCII uppercase characters must never trigger UTF-8 slicing panics
+    let unicode_cmd = "C:\\Usuários\\İstanbül\\App.EXE --flag";
+    let (exe, args) = split_command_line(unicode_cmd);
+    assert_eq!(exe, "C:\\Usuários\\İstanbül\\App.EXE");
+    assert_eq!(args, "--flag");
+}
+
+#[test]
+fn test_win32_icon_extraction_ico_and_nested_game_binary() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Minimal valid 16x16 32bpp RGBA .ico file in TempDir
+    let ico_path = dir.path().join("game_badge.ico");
+    let mut ico = Vec::new();
+    // ICONDIR (6 bytes)
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+    // Pixel data: 40-byte BITMAPINFOHEADER + 16*16*4 XOR + 16*4 AND mask = 1128 bytes
+    let img_size: u32 = 40 + (16 * 16 * 4) + (16 * 4);
+    let img_offset: u32 = 6 + 16;
+    // ICONDIRENTRY (16 bytes)
+    ico.push(16); // width
+    ico.push(16); // height
+    ico.push(0); // colors
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    ico.extend_from_slice(&img_size.to_le_bytes());
+    ico.extend_from_slice(&img_offset.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    ico.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    ico.extend_from_slice(&16i32.to_le_bytes()); // biWidth
+    ico.extend_from_slice(&32i32.to_le_bytes()); // biHeight (2x for XOR+AND)
+    ico.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    ico.extend_from_slice(&0u32.to_le_bytes()); // biCompression
+    ico.extend_from_slice(&((16 * 16 * 4) as u32).to_le_bytes()); // biSizeImage
+    ico.extend_from_slice(&[0u8; 16]); // pels/clr
+    // 16x16 solid wine-red BGRA pixels
+    for _ in 0..(16 * 16) {
+        ico.extend_from_slice(&[0x3A, 0x18, 0xA4, 0xFF]);
+    }
+    // 16x4 AND mask (all opaque = 0)
+    ico.extend_from_slice(&[0u8; 16 * 4]);
+    fs::write(&ico_path, &ico).unwrap();
+
+    let extracted_ico = extract_program_icon_rgba(&ico_path.to_string_lossy(), "", "");
+    assert!(extracted_ico.is_some(), "Should extract RGBA icon from .ico file");
+    let (w, h, rgba) = extracted_ico.unwrap();
+    assert!(w >= 16 && h >= 16);
+    assert_eq!(rgba.len(), (w * h * 4) as usize);
+    assert!(rgba.chunks_exact(4).any(|px| px[3] > 0));
+
+    // 2. Nested game binary (Cyberpunk-style bin\x64\Game.exe) when root has no .exe
+    let game_root = dir.path().join("CyberpunkDemo");
+    let bin_x64 = game_root.join(r"bin\x64");
+    fs::create_dir_all(&bin_x64).unwrap();
+    let nested_exe = bin_x64.join("CyberpunkDemo.exe");
+    fs::copy(r"C:\Windows\regedit.exe", &nested_exe).unwrap();
+
+    let extracted_nested = extract_program_icon_rgba(
+        "",
+        &game_root.to_string_lossy(),
+        r#""C:\Windows\System32\msiexec.exe" /X{1234}"#,
+    );
+    assert!(extracted_nested.is_some(), "Should find icon from nested bin\\x64\\*.exe");
+    let (nw, nh, nrgba) = extracted_nested.unwrap();
+    assert!(nw >= 16 && nh >= 16);
+    assert!(nrgba.chunks_exact(4).any(|px| px[3] > 0));
+
+    // 3. Unreal-style nested binary (<Game>\<Project>\Binaries\Win64\*.exe)
+    let ue_root = dir.path().join("PalworldDemo");
+    let ue_bin = ue_root.join(r"Pal\Binaries\Win64");
+    fs::create_dir_all(&ue_bin).unwrap();
+    fs::copy(r"C:\Windows\regedit.exe", ue_bin.join("PalworldDemo-Win64-Shipping.exe")).unwrap();
+
+    let extracted_ue = extract_program_icon_rgba("", &ue_root.to_string_lossy(), "");
+    assert!(extracted_ue.is_some(), "Should find icon from Unreal <Project>\\Binaries\\Win64\\*.exe");
+}
+
+#[test]
+fn test_windows_tools_catalog_has_stable_ids_and_ascii_icons() {
+    let tools = windows_tools_catalog();
+    assert_eq!(tools.len(), 18);
+
+    let expected_ids = [
+        "restore", "registry", "taskmgr", "services", "events", "resmon", "perfmon",
+        "diskclean", "diskmgmt", "device", "sysinfo", "scheduler", "sysprops",
+        "network", "firewall", "appwiz", "powershell", "security",
+    ];
+    let mut seen_ids = HashSet::new();
+    for (tool, expected) in tools.iter().zip(expected_ids.iter()) {
+        assert_eq!(tool.id, *expected);
+        assert_eq!(tool.icon_id, *expected);
+        assert!(seen_ids.insert(tool.id));
+        assert!(
+            tool.icon.is_ascii() && !tool.icon.is_empty(),
+            "Tool '{}' icon '{}' must be non-empty ASCII to avoid tofu boxes",
+            tool.id,
+            tool.icon
+        );
+    }
+}
+
+#[test]
+fn test_safelist_edge_cases_and_wildcard_globs() {
+    // Long-form hive names & HKCR CLSID must also be blocked
+    assert!(is_protected_registry_path(
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion",
+        &[]
+    ));
+    assert!(is_protected_registry_path(r"HKCR\CLSID\{00000000-0000-0000-0000-000000000000}", &[]));
+    assert!(is_protected_registry_path(r"HKCU\SOFTWARE\Policies\Microsoft", &[]));
+
+    // Shredder must refuse individual files inside C:\Windows
+    assert!(shred_single_file(Path::new(r"C:\Windows\regedit.exe"), ShredAlgorithm::SingleZero).is_err());
+    let res = shred_paths(
+        &[Path::new(r"C:\Windows\regedit.exe").to_path_buf()],
+        ShredAlgorithm::SingleZero,
+        None,
+        |_, _| {},
+    );
+    assert!(!res.success);
+    assert_eq!(res.items_failed, 1);
+
+    // Multi-wildcard and single-char glob edge cases
+    assert!(wildcard_match("archive.tar.tmp", "*.*.tmp"));
+    assert!(wildcard_match("cache.tmp1", "*.tmp*"));
+    assert!(wildcard_match("log_1.txt", "log_?.txt"));
+    assert!(!wildcard_match("log_12.txt", "log_?.txt"));
+}
+
+#[test]
+fn test_revo_precision_gemini_pwa_never_targets_google_chrome_or_vendor_roots() {
+    // Publisher "Google" and browser PWA InstallLocation must NEVER yield "Google" or "Chrome" tokens
+    let tokens = extract_search_tokens(
+        "Gemini",
+        Some("Google"),
+        Some(r"C:\Program Files (x86)\Google\Chrome\Application"),
+    );
+    assert!(tokens.iter().any(|t| t.eq_ignore_ascii_case("Gemini")));
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("Google")));
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("Chrome")));
+    assert!(!tokens.iter().any(|t| t.eq_ignore_ascii_case("Application")));
+
+    // Multi-product vendor roots are strictly shielded for both folders and registry
+    assert!(is_vendor_root_folder(Path::new(r"C:\Program Files (x86)\Google")));
+    assert!(is_vendor_root_folder(Path::new(r"C:\Program Files\Microsoft")));
+    assert!(is_vendor_root_folder(Path::new(r"C:\Program Files\Adobe")));
+    assert!(!is_vendor_root_folder(Path::new(r"C:\Program Files\Google\Gemini")));
+
+    assert!(is_vendor_root_reg_path(r"HKLM\SOFTWARE\Google"));
+    assert!(is_vendor_root_reg_path(r"HKCU\SOFTWARE\Google"));
+    assert!(is_vendor_root_reg_path(r"HKLM\SOFTWARE\WOW6432Node\Google"));
+    assert!(!is_vendor_root_reg_path(r"HKCU\SOFTWARE\Google\Gemini"));
+
+    // Chromium/Edge PWA detection & app ID extraction
+    let pwa_cmd = r#""C:\Program Files\Google\Chrome\Application\chrome_proxy.exe" --profile-directory=Default --uninstall-app-id=caidcmannjgahlnbpmidmiecjcoiiigg"#;
+    assert!(is_browser_web_app(Some(pwa_cmd), None));
+    assert_eq!(
+        extract_pwa_app_id(Some(pwa_cmd)).as_deref(),
+        Some("caidcmannjgahlnbpmidmiecjcoiiigg")
+    );
+    assert!(!is_browser_web_app(
+        Some(r#""C:\Program Files\MyApp\unins000.exe""#),
+        Some(r"C:\Program Files\MyApp")
+    ));
+
+    // Full scan context for Gemini PWA with Google Chrome installed as a peer program:
+    // MUST NEVER return Chrome's install folder or HKLM/HKCU\SOFTWARE\Google!
+    let chrome_peer = make_test_program(
+        "google-chrome",
+        "Google Chrome",
+        "131.0",
+        "Google LLC",
+        r"C:\Program Files\Google\Chrome\Application",
+        r#""C:\Program Files\Google\Chrome\Application\setup.exe" --uninstall"#,
+        "",
+        550_000,
+        "HKLM",
+        true,
+    );
+    let results = scan_leftovers_with_context(&ScanContext {
+        program_name: "Gemini".into(),
+        publisher: Some("Google".into()),
+        install_location: Some(r"C:\Program Files\Google\Chrome\Application".into()),
+        registry_key_path: None,
+        uninstall_string: Some(pwa_cmd.into()),
+        other_installed_programs: vec![chrome_peer],
+        mode: ScanMode::Moderate,
+        custom_excluded_folders: Vec::new(),
+        custom_excluded_registry: Vec::new(),
+    });
+    for item in &results {
+        let low = item.path.to_lowercase();
+        assert!(
+            !low.ends_with(r"\google")
+                && !low.contains("google-chrome")
+                && !low.contains("googleupdate")
+                && !low.contains(r"\google\chrome\application"),
+            "Gemini PWA scan leaked unrelated Chrome/Google artifact: {}",
+            item.path
+        );
+    }
+}
+
+#[test]
+fn test_icon_resolution_relative_ico_squirrel_and_msi_guid_packing() {
+    // 1. MSI compressed GUID packing (verified against live Windows Installer registry format)
+    assert_eq!(
+        pack_msi_guid("MsiExec.exe /X{16394977-6CA9-462C-99D8-7ABC61F1810B}").as_deref(),
+        Some("779493619AC6C264998DA7CB161F18B0")
+    );
+    assert_eq!(
+        pack_msi_guid("MsiExec.exe /I{7989E57E-52F7-45BE-9D87-E0C4C372752D}").as_deref(),
+        Some("E75E98977F25EB54D9780E4C3C2757D2")
+    );
+    assert!(pack_msi_guid("not-a-guid").is_none());
+
+    // Build a valid 16x16 32bpp RGBA .ico buffer
+    let make_valid_ico = || -> Vec<u8> {
+        let mut ico = Vec::new();
+        ico.extend_from_slice(&0u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        let img_size: u32 = 40 + (16 * 16 * 4) + (16 * 4);
+        let img_offset: u32 = 6 + 16;
+        ico.push(16);
+        ico.push(16);
+        ico.push(0);
+        ico.push(0);
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&img_size.to_le_bytes());
+        ico.extend_from_slice(&img_offset.to_le_bytes());
+        ico.extend_from_slice(&40u32.to_le_bytes());
+        ico.extend_from_slice(&16i32.to_le_bytes());
+        ico.extend_from_slice(&32i32.to_le_bytes());
+        ico.extend_from_slice(&1u16.to_le_bytes());
+        ico.extend_from_slice(&32u16.to_le_bytes());
+        ico.extend_from_slice(&0u32.to_le_bytes());
+        ico.extend_from_slice(&((16 * 16 * 4) as u32).to_le_bytes());
+        ico.extend_from_slice(&[0u8; 16]);
+        for _ in 0..(16 * 16) {
+            ico.extend_from_slice(&[0x4C, 0x22, 0xCD, 0xFF]);
+        }
+        ico.extend_from_slice(&[0u8; 16 * 4]);
+        ico
+    };
+
+    let dir = TempDir::new().unwrap();
+
+    // 2. Relative DisplayIcon (`logo.ico` like mitmproxy) resolved against InstallLocation
+    let mitm_dir = dir.path().join("mitmproxy");
+    fs::create_dir_all(&mitm_dir).unwrap();
+    fs::write(mitm_dir.join("logo.ico"), make_valid_ico()).unwrap();
+    let resolved = resolve_display_icon_path("logo.ico", &mitm_dir.to_string_lossy(), None);
+    assert!(resolved.is_some());
+    assert!(resolved.unwrap().0.ends_with("logo.ico"));
+    let extracted_rel = extract_program_icon_for_app("mitmproxy", "logo.ico", &mitm_dir.to_string_lossy(), "", None);
+    assert!(extracted_rel.is_some(), "Relative DisplayIcon logo.ico must extract cleanly");
+
+    // 3. Extensionless MSI ProductIcon (`NodeIcon` magic header `00 00 01 00`)
+    let node_icon_path = dir.path().join("NodeIcon");
+    fs::write(&node_icon_path, make_valid_ico()).unwrap();
+    let extracted_no_ext =
+        extract_program_icon_for_app("Node.js", &node_icon_path.to_string_lossy(), "", "", None);
+    assert!(extracted_no_ext.is_some(), "Extensionless ICO header file must extract cleanly");
+
+    // 4. Squirrel/Electron app (Discord layout: Update.exe + app.ico + app-1.0.9000\Discord.exe)
+    let squirrel_dir = dir.path().join("DiscordDemo");
+    let app_ver_dir = squirrel_dir.join("app-1.0.9100");
+    fs::create_dir_all(&app_ver_dir).unwrap();
+    // Dummy iconless Update.exe in root
+    fs::write(squirrel_dir.join("Update.exe"), b"MZ-dummy-no-icon").unwrap();
+    fs::write(squirrel_dir.join("app.ico"), make_valid_ico()).unwrap();
+    let extracted_sq = extract_program_icon_for_app(
+        "DiscordDemo",
+        "",
+        &squirrel_dir.to_string_lossy(),
+        &format!(r#""{}" --uninstall"#, squirrel_dir.join("Update.exe").display()),
+        None,
+    );
+    assert!(extracted_sq.is_some(), "Squirrel app must skip Update.exe and extract app.ico");
+}
+
+#[test]
+fn test_live_installed_programs_icon_extraction_coverage() {
+    let dir = TempDir::new().unwrap();
+    let store = AppDataStore::new(Some(dir.path().to_path_buf()));
+    let programs = get_installed_programs(&store, false, false);
+    let shortcut_index = build_start_menu_shortcut_index();
+
+    let mut extracted = 0usize;
+    let mut missing = Vec::new();
+    for p in &programs {
+        if extract_program_icon_for_app(
+            &p.display_name,
+            &p.display_icon,
+            &p.install_location,
+            &p.uninstall_string,
+            Some(&shortcut_index),
+        )
+        .is_some()
+        {
+            extracted += 1;
+        } else {
+            missing.push(p.display_name.clone());
+        }
+    }
+
+    eprintln!(
+        "Live icon extraction: {}/{} ({:.1}%) | still missing ({}): {:?}",
+        extracted,
+        programs.len(),
+        if programs.is_empty() { 100.0 } else { (extracted as f64 / programs.len() as f64) * 100.0 },
+        missing.len(),
+        &missing[..missing.len().min(12)]
+    );
+
+    // Expect high coverage on real Windows installations (only orphan/driver/CLI entries lack any icon)
+    if programs.len() >= 10 {
+        assert!(
+            extracted * 100 / programs.len() >= 80,
+            "Icon extraction coverage too low: {extracted}/{}",
+            programs.len()
+        );
+    }
+}

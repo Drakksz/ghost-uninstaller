@@ -1,0 +1,189 @@
+use crate::app::{ConfirmAction, GhostApp};
+use crate::icons::IconKind;
+use crate::theme::{self, palette, CONTROL_HEIGHT};
+use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
+use egui_extras::{Column, TableBuilder};
+use ghost_core::autorun;
+use ghost_core::system_tools;
+
+pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
+    let tr = app.tr();
+
+    theme::card_frame().show(ui, |ui| {
+        theme::aligned_row(ui, 46.0, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(tr.tracer_banner_title()).size(15.0).strong().color(palette::ACCENT_WINE_SOFT));
+                ui.label(RichText::new(tr.tracer_banner_desc()).color(palette::TEXT_SECONDARY).size(12.0));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::secondary_button(ui, tr.btn_delete_trace()).clicked() {
+                    if let Some(idx) = app.selected_trace_idx {
+                        if let Some(t) = app.traces.get(idx).cloned() {
+                            app.store.delete_trace(&t.id);
+                            app.traces = app.store.load_all_traces();
+                            app.selected_trace_idx = None;
+                            app.status_text = tr.deleted_trace(&t.program_name);
+                        }
+                    }
+                }
+                if theme::danger_icon_button(ui, IconKind::Uninstall, tr.btn_traced_uninstall()).clicked() {
+                    if let Some(idx) = app.selected_trace_idx {
+                        if let Some(t) = app.traces.get(idx).cloned() {
+                            app.open_preloaded_trace_leftovers(&t);
+                        }
+                    }
+                }
+                if theme::primary_icon_button(ui, IconKind::Plus, tr.btn_install_trace()).clicked() {
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter(tr.filter_installers(), &["exe", "msi"])
+                        .pick_file()
+                    {
+                        app.spawn_trace_installer(file.to_string_lossy().to_string());
+                    }
+                }
+            });
+        });
+    });
+
+    ui.add_space(10.0);
+
+    theme::card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::remainder().at_least(180.0))
+            .column(Column::initial(135.0))
+            .column(Column::initial(70.0))
+            .column(Column::initial(70.0))
+            .column(Column::initial(85.0))
+            .column(Column::remainder().at_least(220.0))
+            .sense(egui::Sense::click())
+            .header(28.0, |mut h| {
+                for t in [
+                    tr.col_program_name(),
+                    tr.col_captured_at(),
+                    tr.col_files(),
+                    tr.col_folders(),
+                    tr.col_reg_keys(),
+                    tr.col_installer_path(),
+                ] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).strong().color(palette::TEXT_SECONDARY).size(12.0));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(29.0, app.traces.len(), |mut row| {
+                    let idx = row.index();
+                    row.set_selected(app.selected_trace_idx == Some(idx));
+                    let t = &app.traces[idx];
+                    row.col(|ui| { ui.add(egui::Label::new(&t.program_name).truncate()); });
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(t.completed_utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+                                .color(palette::TEXT_MUTED),
+                        );
+                    });
+                    row.col(|ui| { ui.label(RichText::new(t.added_files.len().to_string()).color(palette::ACCENT_WINE_SOFT)); });
+                    row.col(|ui| { ui.label(RichText::new(t.added_folders.len().to_string()).color(palette::ACCENT_WINE_SOFT)); });
+                    row.col(|ui| { ui.label(RichText::new(t.added_registry_keys.len().to_string()).color(palette::ACCENT_VIOLET_SOFT)); });
+                    row.col(|ui| { ui.add(egui::Label::new(RichText::new(&t.installer_path).color(palette::TEXT_SECONDARY)).truncate()); });
+                    if row.response().clicked() {
+                        app.selected_trace_idx = Some(idx);
+                    }
+                });
+            });
+    });
+}
+
+pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
+    let tr = app.tr();
+
+    theme::win11_toolbar_frame().show(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), CONTROL_HEIGHT),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                if theme::primary_icon_button(ui, IconKind::Power, tr.btn_enable_disable()).clicked() {
+                    if let Some(idx) = app.selected_autorun_idx {
+                        if let Some(entry) = app.autoruns.get_mut(idx) {
+                            let target = !entry.is_enabled;
+                            let (_, msg) = autorun::set_entry_enabled(entry, target);
+                            app.status_text = msg;
+                        }
+                    }
+                }
+                if theme::danger_icon_button(ui, IconKind::Uninstall, tr.btn_delete_entry()).clicked() {
+                    if let Some(idx) = app.selected_autorun_idx {
+                        if let Some(entry) = app.autoruns.get(idx).cloned() {
+                            app.confirm_dialog = Some(ConfirmAction::DeleteAutorun { entry });
+                        }
+                    }
+                }
+                if theme::icon_button(ui, IconKind::Folder, tr.btn_open_file_location(), None).clicked() {
+                    if let Some(idx) = app.selected_autorun_idx {
+                        if let Some(entry) = app.autoruns.get(idx) {
+                            if !entry.executable_path.is_empty() && std::path::Path::new(&entry.executable_path).exists() {
+                                system_tools::open_in_explorer(&entry.executable_path, true);
+                            }
+                        }
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::fluent_search_box(ui, &mut app.autorun_search, tr.search_autorun_hint(), 240.0);
+                });
+            },
+        );
+    });
+
+    ui.add_space(8.0);
+    let q = app.autorun_search.trim().to_lowercase();
+    let visible: Vec<usize> = app
+        .autoruns
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| q.is_empty() || a.name.to_lowercase().contains(&q) || a.command.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect();
+
+    theme::card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
+        TableBuilder::new(ui)
+            .striped(true)
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::initial(88.0))
+            .column(Column::initial(175.0).at_least(120.0))
+            .column(Column::initial(185.0))
+            .column(Column::remainder().at_least(260.0))
+            .sense(egui::Sense::click())
+            .header(28.0, |mut h| {
+                for t in [tr.col_status(), tr.col_startup_name(), tr.col_location(), tr.col_command()] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(t).strong().color(palette::TEXT_SECONDARY).size(12.0));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(29.0, visible.len(), |mut row| {
+                    let idx = visible[row.index()];
+                    row.set_selected(app.selected_autorun_idx == Some(idx));
+                    let a = &app.autoruns[idx];
+                    row.col(|ui| {
+                        let (lbl, col) = if a.is_enabled {
+                            (tr.status_enabled(), palette::SUCCESS)
+                        } else {
+                            (tr.status_disabled(), palette::WARNING)
+                        };
+                        ui.label(RichText::new(lbl).color(col).strong());
+                    });
+                    row.col(|ui| { ui.add(egui::Label::new(&a.name).truncate()); });
+                    row.col(|ui| { ui.label(RichText::new(&a.location_display).color(palette::ACCENT_VIOLET_SOFT)); });
+                    row.col(|ui| { ui.add(egui::Label::new(RichText::new(&a.command).color(palette::TEXT_SECONDARY)).truncate()); });
+                    if row.response().clicked() {
+                        app.selected_autorun_idx = Some(idx);
+                    }
+                });
+            });
+    });
+}

@@ -1,0 +1,32 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --workspace --release
+      - name: Upload portable release
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghost-uninstaller-win64
+          path: |
+            target/release/ghost-uninstaller.exe
+            LICENSE
+            NOTICE.md
+            README.md
