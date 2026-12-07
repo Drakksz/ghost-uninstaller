@@ -1,9 +1,9 @@
 use crate::app::{ConfirmAction, GhostApp};
 use crate::icons::IconKind;
 use crate::theme::{self, palette, CONTROL_HEIGHT};
-use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
-use ghost_core::models::format_bytes;
+use ghost_core::models::{format_bytes, TrackCategory};
 
 pub fn show_junk(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
@@ -74,6 +74,13 @@ pub fn show_junk(app: &mut GhostApp, ui: &mut Ui) {
 pub fn show_tracks(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
 
+    let visible: Vec<usize> = app
+        .track_items
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| app.tracks_category_filter.is_none_or(|cat| t.category == cat))
+        .map(|(i, _)| i)
+        .collect();
     let has_track_sel = app.track_items.iter().any(|t| t.selected);
 
     theme::win11_toolbar_frame().show(ui, |ui| {
@@ -87,12 +94,50 @@ pub fn show_tracks(app: &mut GhostApp, ui: &mut Ui) {
                 }
             });
             if theme::secondary_button(ui, tr.btn_select_all()).clicked() {
-                for t in &mut app.track_items { t.selected = true; }
+                for &idx in &visible {
+                    app.track_items[idx].selected = true;
+                }
             }
             if theme::secondary_button(ui, tr.btn_select_none()).clicked() {
-                for t in &mut app.track_items { t.selected = false; }
+                for &idx in &visible {
+                    app.track_items[idx].selected = false;
+                }
             }
             ui.label(RichText::new(tr.tracks_summary_hint()).color(palette::TEXT_MUTED).size(12.0));
+        });
+    });
+
+    ui.add_space(6.0);
+
+    // Category filter pills + Auto-Close Browsers option
+    theme::win11_toolbar_frame().show(ui, |ui| {
+        theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+            let filters: [(Option<TrackCategory>, &str); 4] = [
+                (None, tr.tracks_filter_all()),
+                (Some(TrackCategory::Windows), tr.track_category(TrackCategory::Windows)),
+                (Some(TrackCategory::Browser), tr.track_category(TrackCategory::Browser)),
+                (Some(TrackCategory::Office), tr.track_category(TrackCategory::Office)),
+            ];
+            for (flt, lbl) in filters {
+                let active = app.tracks_category_filter == flt;
+                let btn = egui::Button::new(
+                    RichText::new(lbl)
+                        .size(12.0)
+                        .color(if active { Color32::WHITE } else { palette::TEXT_SECONDARY }),
+                )
+                .fill(if active { palette::ACCENT_WINE } else { palette::BG_ELEVATED })
+                .stroke(Stroke::new(
+                    1.0,
+                    if active { palette::ACCENT_WINE_BRIGHT } else { palette::BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(14));
+                if ui.add(btn).clicked() {
+                    app.tracks_category_filter = flt;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::fluent_checkbox(ui, &mut app.tracks_close_browsers, tr.chk_auto_close_browsers());
+            });
         });
     });
 
@@ -125,8 +170,9 @@ pub fn show_tracks(app: &mut GhostApp, ui: &mut Ui) {
                 }
             })
             .body(|body| {
-                body.rows(29.0, app.track_items.len(), |mut row| {
-                    let t = &mut app.track_items[row.index()];
+                body.rows(29.0, visible.len(), |mut row| {
+                    let idx = visible[row.index()];
+                    let t = &mut app.track_items[idx];
                     row.col(|ui| { theme::fluent_checkbox(ui, &mut t.selected, ""); });
                     row.col(|ui| { ui.label(RichText::new(tr.track_category(t.category)).color(palette::ACCENT_VIOLET_SOFT)); });
                     row.col(|ui| { ui.label(RichText::new(&t.sub_group).color(palette::ACCENT_WINE_SOFT)); });

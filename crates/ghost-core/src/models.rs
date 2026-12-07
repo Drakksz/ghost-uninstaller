@@ -193,6 +193,8 @@ pub struct WindowsAppPackage {
     pub is_framework: bool,
     pub non_removable: bool,
     pub signature_kind: String,
+    #[serde(skip)]
+    pub selected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +222,19 @@ pub struct AutorunEntry {
     pub source_kind: AutorunSourceKind,
     pub is_enabled: bool,
     pub file_exists: bool,
+    #[serde(default)]
+    pub is_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledTaskEntry {
+    pub task_name: String,
+    pub task_path: String,
+    pub status: String,
+    pub trigger_summary: String,
+    pub author: String,
+    pub action: String,
+    pub is_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +384,10 @@ pub struct AppSettings {
     pub custom_junk_patterns: Vec<String>,
     pub custom_program_groups: HashMap<String, String>,
     #[serde(default)]
+    pub custom_group_names: Vec<String>,
+    #[serde(default)]
+    pub hidden_programs: Vec<String>,
+    #[serde(default)]
     pub program_notes: HashMap<String, String>,
 }
 
@@ -397,6 +416,8 @@ impl Default for AppSettings {
                 "Thumbs.db".into(),
             ],
             custom_program_groups: HashMap::new(),
+            custom_group_names: Vec::new(),
+            hidden_programs: Vec::new(),
             program_notes: HashMap::new(),
         }
     }

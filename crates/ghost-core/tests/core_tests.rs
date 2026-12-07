@@ -1,3 +1,4 @@
+use ghost_core::autorun::{add_autorun_entry, delete_scheduled_task, set_scheduled_task_enabled};
 use ghost_core::installer::{create_shortcut, default_install_dir};
 use ghost_core::junk::{matches_any_wildcard, wildcard_match};
 use ghost_core::leftovers::{
@@ -7,7 +8,7 @@ use ghost_core::leftovers::{
 };
 use ghost_core::models::{
     format_bytes, AppSettings, InstalledProgram, Language, ScanMode, ShredAlgorithm,
-    UninstallHistoryEntry,
+    TrackCategory, TrackCleanerItem, UninstallHistoryEntry, WindowsAppPackage,
 };
 use ghost_core::programs::{
     classify_program, deduplicate_programs, export_programs, get_installed_programs,
@@ -18,7 +19,11 @@ use ghost_core::store::AppDataStore;
 use ghost_core::system_tools::{
     encode_url_query, is_safe_web_url, open_url, open_web_search, windows_tools_catalog,
 };
-use ghost_core::tracer::{begin_trace, finalize_trace};
+use ghost_core::tracer::{
+    active_trace_counts, active_trace_elapsed_secs, begin_trace, export_trace_log, finalize_trace,
+    import_trace_log,
+};
+use ghost_core::tracks::{build_tracks_catalog, close_running_browsers_for_tracks};
 use ghost_core::updater::{
     is_newer_version, is_trusted_github_https_url, parse_semver, parse_sha256sums_for_asset,
     sha256_hex,
@@ -27,6 +32,7 @@ use ghost_core::win32::{
     build_start_menu_shortcut_index, expand_env_vars, extract_program_icon_for_app,
     extract_program_icon_rgba, pack_msi_guid, resolve_display_icon_path,
 };
+use ghost_core::winapps::open_in_microsoft_store;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -406,6 +412,9 @@ fn test_app_settings_deserializes_legacy_json_without_language() {
     let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy settings.json must deserialize");
     assert_eq!(parsed.language, Language::En);
     assert!(parsed.auto_check_updates);
+    assert!(parsed.custom_group_names.is_empty());
+    assert!(parsed.hidden_programs.is_empty());
+    assert!(parsed.program_notes.is_empty());
     assert_eq!(parsed.default_scan_mode, ScanMode::Advanced);
     assert!(!parsed.send_leftovers_to_recycle_bin);
     assert!(parsed.create_restore_point_before_uninstall);
@@ -1039,4 +1048,141 @@ fn test_installer_default_dirs_and_shortcut_creation() {
     .expect("create_shortcut should produce a valid .lnk in TempDir");
     assert!(lnk.is_file());
     assert!(fs::metadata(&lnk).unwrap().len() > 64);
+}
+
+#[test]
+fn test_tracer_live_counts_and_export_import_roundtrip() {
+    let sandbox = TempDir::new().unwrap();
+    let watch_root = sandbox.path().join("WatchRoot");
+    let data_root = sandbox.path().join("GhostData");
+    fs::create_dir_all(&watch_root).unwrap();
+
+    let store = AppDataStore::new(Some(data_root));
+    let session = begin_trace("RoundtripApp", r"C:\fake\installer.exe", Some(vec![watch_root.clone()]));
+    assert!(active_trace_elapsed_secs(&session) <= 5);
+
+    let sub = watch_root.join("RoundtripInstalled");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("main.exe"), b"MZ-demo").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+
+    let (files_live, folders_live) = active_trace_counts(&session);
+    assert!(
+        files_live >= 1 || folders_live >= 1,
+        "active_trace_counts should reflect live watcher activity (files={files_live}, folders={folders_live})"
+    );
+
+    let original = finalize_trace(&store, session).unwrap();
+    let export_file = sandbox.path().join("exports").join("roundtrip.tracelog.json");
+    export_trace_log(&original, &export_file).expect("export_trace_log should succeed");
+    assert!(export_file.is_file());
+
+    // Importing the same file while original ID exists must assign a fresh ID
+    let imported = import_trace_log(&store, &export_file).expect("import_trace_log should succeed");
+    assert_eq!(imported.program_name, original.program_name);
+    assert_ne!(imported.id, original.id, "ID collision must assign a fresh trace ID");
+    assert_eq!(store.load_all_traces().len(), 2);
+
+    // Reject trace JSON with empty program_name
+    let bad_path = sandbox.path().join("bad.tracelog.json");
+    let mut bad_log = original.clone();
+    bad_log.program_name = "   ".into();
+    export_trace_log(&bad_log, &bad_path).unwrap();
+    assert!(import_trace_log(&store, &bad_path).is_err());
+}
+
+#[test]
+fn test_tracks_expanded_catalog_and_browser_whitelist() {
+    let catalog = build_tracks_catalog();
+    let ids: HashSet<&str> = catalog.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids.len(), catalog.len(), "Every privacy track ID must be unique");
+
+    for required in [
+        "win.jumplists",
+        "win.comdlg32",
+        "win.applets_mru",
+        "br.chrome.cookies",
+        "br.chrome.autofill",
+        "br.chrome.sessions",
+        "br.edge.cookies",
+        "br.edge.autofill",
+        "br.edge.sessions",
+        "br.brave.history",
+        "br.brave.cookies",
+        "br.brave.autofill",
+        "br.brave.sessions",
+        "br.opera.cache",
+        "br.opera.history",
+        "br.opera.cookies",
+        "br.opera.autofill",
+        "br.opera.sessions",
+        "br.operagx.cache",
+        "br.operagx.history",
+        "br.operagx.cookies",
+        "br.operagx.autofill",
+        "br.operagx.sessions",
+        "br.vivaldi.cache",
+        "br.vivaldi.history",
+        "br.vivaldi.cookies",
+        "br.vivaldi.autofill",
+        "br.vivaldi.sessions",
+        "br.firefox.cache",
+        "br.firefox.history",
+        "br.firefox.cookies",
+        "br.firefox.autofill",
+        "br.firefox.sessions",
+    ] {
+        assert!(ids.contains(required), "Missing expected privacy track '{required}'");
+    }
+
+    // close_running_browsers_for_tracks MUST strictly ignore non-whitelisted processes
+    let fake_item = TrackCleanerItem {
+        id: "fake.sys".into(),
+        category: TrackCategory::Windows,
+        sub_group: "System".into(),
+        name: "Fake".into(),
+        description: "Must never kill non-browser processes".into(),
+        requires_browser_closed: true,
+        process_name_to_check: Some("explorer.exe".into()),
+        estimated_bytes: 0,
+        item_count: 0,
+        selected: true,
+    };
+    assert_eq!(close_running_browsers_for_tracks(&[fake_item]), 0);
+}
+
+#[test]
+fn test_scheduled_task_protection_and_winapps_guards() {
+    // Scheduled task mutations MUST strictly refuse \Microsoft\* system paths
+    let (en_ok, en_msg) = set_scheduled_task_enabled(r"\Microsoft\Windows\Defrag\", "ScheduledDefrag", false);
+    assert!(!en_ok, "Must refuse disabling Microsoft system scheduled tasks");
+    assert!(en_msg.to_lowercase().contains("protected"));
+
+    let (del_ok, del_msg) = delete_scheduled_task(r"\Microsoft\Windows\UpdateOrchestrator\", "Schedule Scan");
+    assert!(!del_ok, "Must refuse deleting Microsoft system scheduled tasks");
+    assert!(del_msg.to_lowercase().contains("protected"));
+
+    let (del_fwd_ok, _) = delete_scheduled_task("/microsoft/Windows/", "Anything");
+    assert!(!del_fwd_ok, "Forward-slash Microsoft task paths must also be refused");
+
+    let (add_empty_ok, _) = add_autorun_entry("", r"C:\Apps\demo.exe", false);
+    assert!(!add_empty_ok);
+    let (add_cmd_ok, _) = add_autorun_entry("Demo", "   ", false);
+    assert!(!add_cmd_ok);
+
+    // open_in_microsoft_store must reject invalid / injection package family names
+    let bad_app = WindowsAppPackage {
+        name: "Bad".into(),
+        package_full_name: String::new(),
+        package_family_name: "Bad&calc.exe".into(),
+        publisher: String::new(),
+        version: String::new(),
+        architecture: String::new(),
+        install_location: String::new(),
+        is_framework: false,
+        non_removable: false,
+        signature_kind: String::new(),
+        selected: false,
+    };
+    assert!(!open_in_microsoft_store(&bad_app));
 }

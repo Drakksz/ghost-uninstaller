@@ -401,6 +401,7 @@ impl Tr {
             (Language::PtBr, "All Categories") => "Todas Categorias",
             (Language::PtBr, "Recently Installed") => "Recém-Instalados",
             (Language::PtBr, "Broken Entries") => "Entradas Quebradas",
+            (Language::PtBr, "Hidden Programs") => "Programas Ocultos",
             (Language::PtBr, "Games") => "Jogos",
             (Language::PtBr, "Internet") => "Internet",
             (Language::PtBr, "Multimedia") => "Multimídia",
@@ -410,6 +411,7 @@ impl Tr {
             (_, "All Categories") => "All Categories",
             (_, "Recently Installed") => "Recently Installed",
             (_, "Broken Entries") => "Broken Entries",
+            (_, "Hidden Programs") => "Hidden Programs",
             (_, "Games") => "Games",
             (_, "Internet") => "Internet",
             (_, "Multimedia") => "Multimedia",
@@ -2272,6 +2274,258 @@ impl Tr {
             Language::PtBr => format!(
                 "Desinstalação em lote concluída: {ok} sucesso(s), {failed} falha(s) — {leftovers} resíduo(s) para revisão."
             ),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // v1.2.0 Features: Manual Tracer, Custom Groups, Deep Tracks, Autorun Pro
+    // (Scheduled Tasks + Add Startup), Windows Apps Pro
+    // -------------------------------------------------------------------------
+
+    // 1. Manual Installation Tracer & Export/Import
+    pub fn tracer_manual_name_hint(&self) -> &'static str {
+        self.pick("Program name (for manual trace)...", "Nome do programa (rastreio manual)...")
+    }
+
+    pub fn btn_start_manual_trace(&self) -> &'static str {
+        self.pick("Start Manual Trace", "Iniciar Rastreio Manual")
+    }
+
+    pub fn btn_stop_save_trace(&self) -> &'static str {
+        self.pick("Stop & Save Trace", "Parar e Salvar")
+    }
+
+    pub fn btn_cancel_trace(&self) -> &'static str {
+        self.pick("Cancel Trace", "Cancelar")
+    }
+
+    pub fn btn_export_trace(&self) -> &'static str {
+        self.pick("Export Log", "Exportar Log")
+    }
+
+    pub fn btn_import_trace(&self) -> &'static str {
+        self.pick("Import Log", "Importar Log")
+    }
+
+    pub fn tracer_live_monitoring(&self, name: &str, files: usize, folders: usize, secs: u64) -> String {
+        match self.0 {
+            Language::En => format!(
+                "LIVE TRACE ACTIVE: '{name}' • {files} file(s), {folders} folder(s) captured • {secs}s elapsed"
+            ),
+            Language::PtBr => format!(
+                "RASTREIO AO VIVO: '{name}' • {files} arquivo(s), {folders} pasta(s) capturados • {secs}s"
+            ),
+        }
+    }
+
+    pub fn tracer_live_hint(&self) -> &'static str {
+        self.pick(
+            "Install your application normally now. Click 'Stop & Save Trace' once the installer finishes.",
+            "Instale seu programa normalmente agora. Clique em 'Parar e Salvar' assim que o instalador concluir.",
+        )
+    }
+
+    pub fn status_trace_exported(&self, path: &str) -> String {
+        match self.0 {
+            Language::En => format!("Trace log exported to {path}"),
+            Language::PtBr => format!("Log de rastreio exportado para {path}"),
+        }
+    }
+
+    pub fn status_trace_imported(&self, name: &str) -> String {
+        match self.0 {
+            Language::En => format!("Imported trace log for '{name}'."),
+            Language::PtBr => format!("Log de rastreio importado para '{name}'."),
+        }
+    }
+
+    pub fn status_trace_canceled(&self) -> &'static str {
+        self.pick("Manual installation trace canceled.", "Rastreio manual cancelado.")
+    }
+
+    // 2. Custom Program Groups & Hide/Unhide
+    pub fn ribbon_manage_groups(&self) -> &'static str {
+        self.pick("Groups", "Grupos")
+    }
+
+    pub fn ctx_assign_group(&self) -> &'static str {
+        self.pick("Assign to Group", "Atribuir a Grupo")
+    }
+
+    pub fn ctx_group_auto(&self) -> &'static str {
+        self.pick("Auto (Default)", "Automático (Padrão)")
+    }
+
+    pub fn ctx_hide_program(&self) -> &'static str {
+        self.pick("Hide Program", "Ocultar Programa")
+    }
+
+    pub fn ctx_unhide_program(&self) -> &'static str {
+        self.pick("Unhide Program", "Mostrar Programa")
+    }
+
+    pub fn groups_modal_title(&self) -> &'static str {
+        self.pick("Custom Program Groups", "Grupos Personalizados de Programas")
+    }
+
+    pub fn groups_desc(&self) -> &'static str {
+        self.pick(
+            "Create custom groups and right-click any program to organize your inventory.",
+            "Crie grupos personalizados e clique com o botão direito em qualquer programa para organizar.",
+        )
+    }
+
+    pub fn groups_new_hint(&self) -> &'static str {
+        self.pick("New group name (e.g. Work, Audio, Emulators)...", "Novo grupo (ex.: Trabalho, Áudio, Emuladores)...")
+    }
+
+    pub fn groups_empty(&self) -> &'static str {
+        self.pick("No custom groups created yet.", "Nenhum grupo personalizado criado ainda.")
+    }
+
+    pub fn groups_members_count(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("{count} app(s)"),
+            Language::PtBr => format!("{count} app(s)"),
+        }
+    }
+
+    pub fn status_group_assigned(&self, prog: &str, group: &str) -> String {
+        match self.0 {
+            Language::En => format!("Assigned '{prog}' to group '{group}'."),
+            Language::PtBr => format!("'{prog}' atribuído ao grupo '{group}'."),
+        }
+    }
+
+    pub fn status_program_hidden(&self, prog: &str, hidden: bool) -> String {
+        match (self.0, hidden) {
+            (Language::En, true) => format!("Hidden '{prog}'. Switch category to 'Hidden Programs' to restore."),
+            (Language::En, false) => format!("Restored '{prog}' to main program list."),
+            (Language::PtBr, true) => format!("'{prog}' ocultado. Selecione 'Programas Ocultos' para restaurar."),
+            (Language::PtBr, false) => format!("'{prog}' restaurado para a lista principal."),
+        }
+    }
+
+    // 3. Deeper Tracks Cleaner (Category Filter + Auto-Close Browsers)
+    pub fn tracks_filter_all(&self) -> &'static str {
+        self.pick("All", "Todos")
+    }
+
+    pub fn chk_auto_close_browsers(&self) -> &'static str {
+        self.pick("Auto-close running browsers", "Fechar navegadores abertos")
+    }
+
+    // 4. Autorun Pro (Startup + Scheduled Tasks + Add Startup Item + Live Running)
+    pub fn autorun_tab_startup(&self) -> &'static str {
+        self.pick("Startup Items", "Itens de Inicialização")
+    }
+
+    pub fn autorun_tab_tasks(&self) -> &'static str {
+        self.pick("Scheduled Tasks", "Tarefas Agendadas")
+    }
+
+    pub fn status_running(&self) -> &'static str {
+        self.pick("RUNNING", "RODANDO")
+    }
+
+    pub fn btn_add_startup_entry(&self) -> &'static str {
+        self.pick("Add Entry", "Adicionar Item")
+    }
+
+    pub fn add_autorun_modal_title(&self) -> &'static str {
+        self.pick("Add Startup Entry", "Adicionar Item de Inicialização")
+    }
+
+    pub fn add_autorun_name_label(&self) -> &'static str {
+        self.pick("Entry Name:", "Nome do Item:")
+    }
+
+    pub fn add_autorun_exe_label(&self) -> &'static str {
+        self.pick("Executable Path:", "Executável:")
+    }
+
+    pub fn add_autorun_args_label(&self) -> &'static str {
+        self.pick("Arguments (optional):", "Argumentos (opcional):")
+    }
+
+    pub fn add_autorun_all_users(&self) -> &'static str {
+        self.pick("All Users (HKLM — requires Admin)", "Todos os Usuários (HKLM — requer Admin)")
+    }
+
+    pub fn col_task_name(&self) -> &'static str {
+        self.pick("Task Name", "Nome da Tarefa")
+    }
+
+    pub fn col_task_path(&self) -> &'static str {
+        self.pick("Folder", "Pasta")
+    }
+
+    pub fn col_task_author(&self) -> &'static str {
+        self.pick("Author", "Autor")
+    }
+
+    pub fn col_task_action(&self) -> &'static str {
+        self.pick("Action / Command", "Ação / Comando")
+    }
+
+    pub fn search_tasks_hint(&self) -> &'static str {
+        self.pick("Filter scheduled tasks...", "Filtrar tarefas agendadas...")
+    }
+
+    pub fn status_scanning_tasks(&self) -> &'static str {
+        self.pick("Loading Windows Scheduled Tasks...", "Carregando Tarefas Agendadas do Windows...")
+    }
+
+    pub fn status_loaded_tasks(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Loaded {count} third-party scheduled task(s)."),
+            Language::PtBr => format!("{count} tarefa(s) agendada(s) de terceiros carregada(s)."),
+        }
+    }
+
+    pub fn confirm_delete_task_title(&self) -> &'static str {
+        self.pick("Delete Scheduled Task", "Excluir Tarefa Agendada")
+    }
+
+    pub fn confirm_delete_task_body(&self, name: &str) -> String {
+        match self.0 {
+            Language::En => format!("Permanently delete Windows Scheduled Task '{name}'?"),
+            Language::PtBr => format!("Excluir permanentemente a Tarefa Agendada '{name}'?"),
+        }
+    }
+
+    // 5. Windows Apps (UWP / MSIX) Pro
+    pub fn btn_reset_winapp(&self) -> &'static str {
+        self.pick("Reset App", "Resetar App")
+    }
+
+    pub fn btn_reset_store(&self) -> &'static str {
+        self.pick("Reset Store", "Resetar Store")
+    }
+
+    pub fn ctx_open_in_store(&self) -> &'static str {
+        self.pick("Open in Microsoft Store", "Abrir na Microsoft Store")
+    }
+
+    pub fn ctx_copy_package_name(&self) -> &'static str {
+        self.pick("Copy Package Name", "Copiar Nome do Pacote")
+    }
+
+    pub fn confirm_batch_winapps_title(&self) -> &'static str {
+        self.pick("Batch Remove Windows Apps", "Remover Apps do Windows em Lote")
+    }
+
+    pub fn confirm_batch_winapps_body(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Uninstall {count} checked Windows App package(s)?"),
+            Language::PtBr => format!("Desinstalar {count} pacote(s) de App do Windows marcado(s)?"),
+        }
+    }
+
+    pub fn status_resetting_winapp(&self, name: &str) -> String {
+        match self.0 {
+            Language::En => format!("Resetting Windows App '{name}'..."),
+            Language::PtBr => format!("Resetando App do Windows '{name}'..."),
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::leftovers;
 use crate::models::WindowsAppPackage;
-use crate::win32::CREATE_NO_WINDOW;
+use crate::win32::{self, CREATE_NO_WINDOW};
 use serde_json::Value;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -65,6 +65,7 @@ pub fn get_windows_apps(include_frameworks: bool, include_non_removable: bool) -
             is_framework,
             non_removable,
             signature_kind: str_field("SignatureKind"),
+            selected: false,
         });
     }
 
@@ -113,6 +114,87 @@ pub fn remove_windows_app(app: &WindowsAppPackage, remove_app_data: bool) -> (bo
     }
 
     (true, format!("Removed Windows App '{}'.", app.name))
+}
+
+/// Reset a Windows Store / UWP app to its default state via `Reset-AppxPackage` (no console flash).
+pub fn reset_windows_app(app: &WindowsAppPackage) -> (bool, String) {
+    let pkg = app.package_full_name.trim();
+    if pkg.is_empty() {
+        return (false, "PackageFullName is empty.".into());
+    }
+    let escaped = pkg.replace('\'', "''");
+    let script = format!("Reset-AppxPackage -Package '{escaped}' -ErrorAction Stop");
+    let Ok(out) = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .output()
+    else {
+        return (false, "Failed to invoke PowerShell.".into());
+    };
+
+    if out.status.success() {
+        (true, format!("Reset Windows App '{}' to factory defaults.", app.name))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        (
+            false,
+            if err.is_empty() {
+                format!("Failed to reset Windows App '{}'.", app.name)
+            } else {
+                err
+            },
+        )
+    }
+}
+
+/// Clear and reset the Microsoft Store cache using `wsreset.exe`.
+pub fn reset_microsoft_store() -> (bool, String) {
+    match Command::new("wsreset.exe").spawn() {
+        Ok(_) => (true, "Launched Microsoft Store cache reset (wsreset.exe).".into()),
+        Err(e) => (false, format!("Could not launch wsreset.exe: {e}")),
+    }
+}
+
+/// Open a Windows App's product page in Microsoft Store via `ms-windows-store://pdp/?PFN=<pfn>`.
+pub fn open_in_microsoft_store(app: &WindowsAppPackage) -> bool {
+    let pfn = app.package_family_name.trim();
+    if pfn.is_empty()
+        || !pfn
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return false;
+    }
+    win32::shell_open(&format!("ms-windows-store://pdp/?PFN={pfn}"))
+}
+
+/// Sequentially remove a batch of Windows Apps and return `(ok_count, fail_count, summary)`.
+pub fn remove_windows_apps_batch(apps: &[WindowsAppPackage], delete_data: bool) -> (usize, usize, String) {
+    let mut ok_count = 0usize;
+    let mut fail_count = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for app in apps {
+        let (ok, msg) = remove_windows_app(app, delete_data);
+        if ok {
+            ok_count += 1;
+        } else {
+            fail_count += 1;
+            if first_error.is_none() {
+                first_error = Some(msg);
+            }
+        }
+    }
+
+    let summary = if fail_count == 0 {
+        format!("Removed {ok_count} Windows App(s).")
+    } else {
+        format!(
+            "Removed {ok_count} Windows App(s), {fail_count} failed ({}).",
+            first_error.unwrap_or_else(|| "see logs".into())
+        )
+    };
+    (ok_count, fail_count, summary)
 }
 
 fn clean_publisher(raw: &str) -> String {

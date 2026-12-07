@@ -14,6 +14,8 @@ use std::time::Duration;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
 use winreg::RegKey;
 
+pub type ActiveTraceSession = TraceSession;
+
 pub struct TraceSession {
     pub program_name: String,
     pub installer_path: String,
@@ -25,6 +27,55 @@ pub struct TraceSession {
     watched_files: Arc<Mutex<HashSet<String>>>,
     watched_folders: Arc<Mutex<HashSet<String>>>,
     _watchers: Vec<RecommendedWatcher>,
+}
+
+/// Return live `(files_detected, folders_detected)` counts from an active trace session's watchers.
+pub fn active_trace_counts(session: &ActiveTraceSession) -> (usize, usize) {
+    let files = session.watched_files.lock().map(|g| g.len()).unwrap_or(0);
+    let folders = session.watched_folders.lock().map(|g| g.len()).unwrap_or(0);
+    (files, folders)
+}
+
+/// Return elapsed wall-clock seconds since `session` began.
+pub fn active_trace_elapsed_secs(session: &ActiveTraceSession) -> u64 {
+    (Utc::now() - session.started_utc).num_seconds().max(0) as u64
+}
+
+/// Export a saved `TraceLog` as pretty-printed JSON to `dest`.
+pub fn export_trace_log(trace: &TraceLog, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create export directory: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(trace)
+        .map_err(|e| format!("Failed to serialize trace log: {e}"))?;
+    fs::write(dest, json).map_err(|e| format!("Failed to write trace log '{}': {e}", dest.display()))
+}
+
+/// Import a `TraceLog` JSON file from `src`, validating `program_name` and assigning a fresh ID on collision.
+pub fn import_trace_log(store: &AppDataStore, src: &Path) -> Result<TraceLog, String> {
+    let raw = fs::read_to_string(src)
+        .map_err(|e| format!("Could not read trace log '{}': {e}", src.display()))?;
+    let mut log: TraceLog = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Invalid trace log JSON: {e}"))?;
+    if log.program_name.trim().is_empty() {
+        return Err("Invalid trace log: 'program_name' must not be empty.".into());
+    }
+    log.program_name = log.program_name.trim().to_string();
+
+    let existing_ids: HashSet<String> = store
+        .load_all_traces()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    if log.id.trim().is_empty() || existing_ids.contains(&log.id) {
+        log.id = short_id();
+    }
+
+    store.save_trace(&log)?;
+    Ok(log)
 }
 
 pub fn begin_trace(program_name: &str, installer_path: &str, custom_roots: Option<Vec<PathBuf>>) -> TraceSession {
@@ -177,7 +228,21 @@ pub fn run_installer_and_trace(store: &AppDataStore, program_name: &str, install
 pub fn trace_to_leftovers(log: &TraceLog) -> Vec<LeftoverItem> {
     let mut items = Vec::new();
     for key in &log.added_registry_keys {
-        if leftovers::registry_key_exists(key) {
+        if let Some((reg_key, val_name)) = key.rsplit_once("::") {
+            if registry_value_exists(reg_key, val_name) {
+                items.push(LeftoverItem {
+                    kind: LeftoverKind::RegistryValue,
+                    path: key.clone(),
+                    detail: format!("Traced registry value ({})", log.program_name),
+                    size_bytes: 0,
+                    confidence: ConfidenceLevel::High,
+                    discovered_in_mode: ScanMode::Safe,
+                    is_locked: false,
+                    locking_processes: Vec::new(),
+                    selected: true,
+                });
+            }
+        } else if leftovers::registry_key_exists(key) {
             items.push(LeftoverItem {
                 kind: LeftoverKind::RegistryKey,
                 path: key.clone(),
@@ -264,22 +329,50 @@ fn capture_top_level_folders(roots: &[PathBuf]) -> HashSet<String> {
     set
 }
 
+fn registry_value_exists(full_key_path: &str, value_name: &str) -> bool {
+    let Some((hive, sub)) = leftovers::parse_registry_path(full_key_path) else {
+        return false;
+    };
+    RegKey::predef(hive)
+        .open_subkey_with_flags(&sub, KEY_READ | KEY_WOW64_64KEY)
+        .ok()
+        .is_some_and(|k| k.get_raw_value(value_name).is_ok())
+}
+
 fn capture_registry_snapshot() -> HashSet<String> {
     let mut keys = HashSet::new();
-    let targets = [
+    let subkey_targets = [
         (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
         (HKEY_CURRENT_USER, KEY_READ | KEY_WOW64_64KEY, "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         (HKEY_CURRENT_USER, KEY_READ | KEY_WOW64_64KEY, "HKCU", "SOFTWARE"),
         (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", "SOFTWARE"),
-        (HKEY_CURRENT_USER, KEY_READ | KEY_WOW64_64KEY, "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", r"SOFTWARE\WOW6432Node"),
     ];
 
-    for (hive, flags, label, sub) in targets {
+    for (hive, flags, label, sub) in subkey_targets {
         if let Ok(k) = RegKey::predef(hive).open_subkey_with_flags(sub, flags) {
             for name in k.enum_keys().flatten() {
                 keys.insert(format!(r"{label}\{sub}\{name}"));
+            }
+        }
+    }
+
+    // Capture startup Run values (and any nested subkeys) in HKCU / HKLM / WOW6432Node
+    let run_targets = [
+        (HKEY_CURRENT_USER, KEY_READ | KEY_WOW64_64KEY, "HKCU", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+        (HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY, "HKLM", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
+    ];
+    for (hive, flags, label, sub) in run_targets {
+        if let Ok(k) = RegKey::predef(hive).open_subkey_with_flags(sub, flags) {
+            for name in k.enum_keys().flatten() {
+                keys.insert(format!(r"{label}\{sub}\{name}"));
+            }
+            for (val_name, _) in k.enum_values().flatten() {
+                if !val_name.is_empty() {
+                    keys.insert(format!(r"{label}\{sub}::{val_name}"));
+                }
             }
         }
     }

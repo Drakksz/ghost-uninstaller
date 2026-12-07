@@ -10,6 +10,16 @@ const CATEGORIES: &[&str] = &[
     "All Categories",
     "Recently Installed",
     "Broken Entries",
+    "Hidden Programs",
+    "Games",
+    "Internet",
+    "Multimedia",
+    "Development",
+    "Utilities",
+    "Other",
+];
+
+const ASSIGNABLE_CATEGORIES: &[&str] = &[
     "Games",
     "Internet",
     "Multimedia",
@@ -24,11 +34,21 @@ enum ProgramCtxAction {
     ScanLeftovers(usize),
     RemoveBroken(usize),
     Properties(usize),
+    AssignGroup { name: String, group: Option<String> },
+    SetHidden { name: String, hidden: bool },
     OpenRegEdit(String),
     OpenFolder(String),
     OpenWebsite(String),
     SearchOnline(String),
     CopyReg(String),
+}
+
+fn category_display_label(tr: crate::i18n::Tr, key: &str) -> &str {
+    if CATEGORIES.contains(&key) {
+        tr.program_category(key)
+    } else {
+        key
+    }
 }
 
 pub fn show(app: &mut GhostApp, ui: &mut Ui) {
@@ -69,6 +89,11 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                 app.hunter.active = !app.hunter.active;
             }
 
+            if theme::ribbon_tile(ui, IconKind::Sliders, tr.ribbon_manage_groups(), palette::ACCENT_VIOLET_SOFT, false).clicked() {
+                app.groups_modal_open = true;
+                app.groups_modal_opened_at = ui.ctx().input(|i| i.time);
+            }
+
             if theme::ribbon_tile(ui, IconKind::ExportHtml, tr.ribbon_export_html(), palette::ACCENT_VIOLET_SOFT, false).clicked() {
                 export_report(app, "html");
             }
@@ -97,7 +122,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
             }
         };
 
-        if ui.available_width() >= 840.0 {
+        if ui.available_width() >= 940.0 {
             theme::aligned_row(ui, 56.0, |ui| paint_ribbon(ui, true));
         } else {
             ui.horizontal_wrapped(|ui| paint_ribbon(ui, false));
@@ -114,11 +139,17 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
             theme::fluent_search_box(ui, &mut app.program_search, tr.search_programs_hint(), 240.0);
 
             egui::ComboBox::from_id_salt("prog_cat")
-                .selected_text(tr.program_category(&app.program_category))
-                .width(142.0)
+                .selected_text(category_display_label(tr, &app.program_category))
+                .width(148.0)
                 .show_ui(ui, |ui| {
                     for &cat in CATEGORIES {
                         ui.selectable_value(&mut app.program_category, cat.to_string(), tr.program_category(cat));
+                    }
+                    if !app.settings.custom_group_names.is_empty() {
+                        ui.separator();
+                        for grp in &app.settings.custom_group_names {
+                            ui.selectable_value(&mut app.program_category, grp.clone(), grp);
+                        }
                     }
                 });
 
@@ -214,7 +245,15 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
         .iter()
         .enumerate()
         .filter(|(_, p)| {
-            let cat_ok = if cat == "All Categories" {
+            let is_hidden = app.is_program_hidden(&p.display_name);
+            if cat == "Hidden Programs" {
+                if !is_hidden {
+                    return false;
+                }
+            } else if is_hidden {
+                return false;
+            }
+            let cat_ok = if cat == "All Categories" || cat == "Hidden Programs" {
                 true
             } else if cat == "Recently Installed" {
                 p.is_recently_installed()
@@ -339,8 +378,18 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                                 ctx_action = Some(ProgramCtxAction::Uninstall { idx, silent: false });
                             }
                             let prog_snap = prog.clone();
+                            let custom_groups = app.settings.custom_group_names.clone();
+                            let is_hidden = app.is_program_hidden(&prog_snap.display_name);
                             click.context_menu(|ui| {
-                                show_program_context_menu(ui, tr, idx, &prog_snap, &mut ctx_action);
+                                show_program_context_menu(
+                                    ui,
+                                    tr,
+                                    idx,
+                                    &prog_snap,
+                                    &custom_groups,
+                                    is_hidden,
+                                    &mut ctx_action,
+                                );
                             });
                         }
                     });
@@ -445,7 +494,10 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                             ui.label(RichText::new(prog.install_date.as_deref().unwrap_or("—")).color(palette::TEXT_MUTED));
                         });
                         row.col(|ui| {
-                            ui.label(RichText::new(tr.program_category(&prog.category)).color(palette::ACCENT_VIOLET_SOFT));
+                            ui.label(
+                                RichText::new(category_display_label(tr, &prog.category))
+                                    .color(palette::ACCENT_VIOLET_SOFT),
+                            );
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(prog.arch_display()).color(palette::TEXT_MUTED));
@@ -460,8 +512,22 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                             ctx_action = Some(ProgramCtxAction::Uninstall { idx, silent: false });
                         }
                         let prog_snap = prog.clone();
+                        let custom_groups = app.settings.custom_group_names.clone();
+                        let is_hidden = app
+                            .settings
+                            .hidden_programs
+                            .iter()
+                            .any(|h| h.eq_ignore_ascii_case(&prog_snap.display_name));
                         resp.context_menu(|ui| {
-                            show_program_context_menu(ui, tr, idx, &prog_snap, &mut ctx_action);
+                            show_program_context_menu(
+                                ui,
+                                tr,
+                                idx,
+                                &prog_snap,
+                                &custom_groups,
+                                is_hidden,
+                                &mut ctx_action,
+                            );
                         });
                     });
                 });
@@ -537,7 +603,10 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
     let no_modal_open = app.uninstall_wizard.is_none()
         && !app.leftover_modal.open
         && app.confirm_dialog.is_none()
-        && !app.update_modal_open;
+        && !app.update_modal_open
+        && !app.groups_modal_open
+        && !app.add_autorun_open
+        && app.properties_program.is_none();
     if no_modal_open
         && !ui.ctx().wants_keyboard_input()
         && ui.ctx().input(|i| i.key_pressed(egui::Key::Delete))
@@ -594,6 +663,12 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                     app.open_program_properties(p, ui.ctx().input(|i| i.time));
                 }
             }
+            ProgramCtxAction::AssignGroup { name, group } => {
+                app.assign_program_group(name, group);
+            }
+            ProgramCtxAction::SetHidden { name, hidden } => {
+                app.set_program_hidden(name, hidden);
+            }
             ProgramCtxAction::OpenRegEdit(reg) => {
                 let _ = system_tools::open_in_regedit(&reg);
             }
@@ -619,6 +694,8 @@ fn show_program_context_menu(
     tr: crate::i18n::Tr,
     idx: usize,
     prog: &ghost_core::models::InstalledProgram,
+    custom_groups: &[String],
+    is_hidden: bool,
     action: &mut Option<ProgramCtxAction>,
 ) {
     if ui.button(tr.ctx_uninstall_deep()).clicked() {
@@ -646,6 +723,50 @@ fn show_program_context_menu(
         *action = Some(ProgramCtxAction::Properties(idx));
         ui.close_menu();
     }
+    ui.menu_button(tr.ctx_assign_group(), |ui| {
+        if ui.button(tr.ctx_group_auto()).clicked() {
+            *action = Some(ProgramCtxAction::AssignGroup {
+                name: prog.display_name.clone(),
+                group: None,
+            });
+            ui.close_menu();
+        }
+        ui.separator();
+        for &cat in ASSIGNABLE_CATEGORIES {
+            if ui.button(tr.program_category(cat)).clicked() {
+                *action = Some(ProgramCtxAction::AssignGroup {
+                    name: prog.display_name.clone(),
+                    group: Some(cat.to_string()),
+                });
+                ui.close_menu();
+            }
+        }
+        if !custom_groups.is_empty() {
+            ui.separator();
+            for grp in custom_groups {
+                if ui.button(grp).clicked() {
+                    *action = Some(ProgramCtxAction::AssignGroup {
+                        name: prog.display_name.clone(),
+                        group: Some(grp.clone()),
+                    });
+                    ui.close_menu();
+                }
+            }
+        }
+    });
+    let hide_lbl = if is_hidden {
+        tr.ctx_unhide_program()
+    } else {
+        tr.ctx_hide_program()
+    };
+    if ui.button(hide_lbl).clicked() {
+        *action = Some(ProgramCtxAction::SetHidden {
+            name: prog.display_name.clone(),
+            hidden: !is_hidden,
+        });
+        ui.close_menu();
+    }
+    ui.separator();
     if !prog.registry_key_path.is_empty() && ui.button(tr.ctx_open_in_regedit()).clicked() {
         *action = Some(ProgramCtxAction::OpenRegEdit(prog.registry_key_path.clone()));
         ui.close_menu();
