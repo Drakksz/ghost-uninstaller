@@ -84,25 +84,27 @@ pub fn show_shredder(app: &mut GhostApp, ui: &mut Ui) {
                 ui.label(RichText::new(tr.shredder_card_desc()).color(palette::TEXT_SECONDARY).size(12.0));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::secondary_button(ui, tr.btn_clear_queue()).clicked() {
-                    app.shred_queue.clear();
-                }
-                if theme::icon_button(ui, IconKind::Folder, tr.btn_add_folder(), None).clicked() {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        if !app.shred_queue.contains(&dir) {
-                            app.shred_queue.push(dir);
-                        }
+                ui.add_enabled_ui(!app.shred_running, |ui| {
+                    if theme::secondary_button(ui, tr.btn_clear_queue()).clicked() {
+                        app.shred_queue.clear();
                     }
-                }
-                if theme::icon_button(ui, IconKind::Plus, tr.btn_add_files(), Some(palette::ACCENT_WINE_SOFT)).clicked() {
-                    if let Some(files) = rfd::FileDialog::new().pick_files() {
-                        for f in files {
-                            if !app.shred_queue.contains(&f) {
-                                app.shred_queue.push(f);
+                    if theme::icon_button(ui, IconKind::Folder, tr.btn_add_folder(), None).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            if !app.shred_queue.contains(&dir) {
+                                app.shred_queue.push(dir);
                             }
                         }
                     }
-                }
+                    if theme::icon_button(ui, IconKind::Plus, tr.btn_add_files(), Some(palette::ACCENT_WINE_SOFT)).clicked() {
+                        if let Some(files) = rfd::FileDialog::new().pick_files() {
+                            for f in files {
+                                if !app.shred_queue.contains(&f) {
+                                    app.shred_queue.push(f);
+                                }
+                            }
+                        }
+                    }
+                });
             });
         });
     });
@@ -125,9 +127,11 @@ pub fn show_shredder(app: &mut GhostApp, ui: &mut Ui) {
                         ui.label(RichText::new(tag).color(palette::ACCENT_VIOLET_SOFT).monospace());
                         ui.label(path.to_string_lossy().as_ref());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::small_icon_button(ui, IconKind::Close, palette::TEXT_MUTED).clicked() {
-                                remove_idx = Some(i);
-                            }
+                            ui.add_enabled_ui(!app.shred_running, |ui| {
+                                if theme::small_icon_button(ui, IconKind::Close, palette::TEXT_MUTED).clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
                         });
                     });
                 }
@@ -141,11 +145,9 @@ pub fn show_shredder(app: &mut GhostApp, ui: &mut Ui) {
     ui.add_space(10.0);
 
     theme::win11_toolbar_frame().show(ui, |ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), CONTROL_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(tr.overwrite_algorithm()).color(palette::TEXT_SECONDARY));
+        theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+            ui.label(RichText::new(tr.overwrite_algorithm()).color(palette::TEXT_SECONDARY));
+            ui.add_enabled_ui(!app.shred_running, |ui| {
                 egui::ComboBox::from_id_salt("shred_algo")
                     .selected_text(tr.shred_algo_label(app.shred_algo))
                     .width(250.0)
@@ -154,14 +156,22 @@ pub fn show_shredder(app: &mut GhostApp, ui: &mut Ui) {
                             ui.selectable_value(&mut app.shred_algo, algo, tr.shred_algo_label(algo));
                         }
                     });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_enabled_ui(!app.shred_queue.is_empty() && !app.busy, |ui| {
-                        if theme::danger_icon_button(ui, IconKind::Shredder, tr.btn_shred_permanently()).clicked() {
-                            app.confirm_dialog = Some(ConfirmAction::ExecuteShred);
-                        }
-                    });
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(!app.shred_queue.is_empty() && !app.busy && !app.shred_running, |ui| {
+                    if theme::danger_icon_button(ui, IconKind::Shredder, tr.btn_shred_permanently()).clicked() {
+                        app.confirm_dialog = Some(ConfirmAction::ExecuteShred);
+                    }
                 });
-            },
-        );
+                ui.add_enabled_ui(app.shred_running, |ui| {
+                    if theme::secondary_button(ui, tr.btn_cancel_shred()).clicked() {
+                        app.shred_cancel.store(true, Ordering::Relaxed);
+                    }
+                });
+                if app.shred_running {
+                    ui.add(egui::Spinner::new().size(14.0).color(palette::ACCENT_WINE_BRIGHT));
+                }
+            });
+        });
     });
 }

@@ -9,6 +9,7 @@ use ghost_core::system_tools;
 const CATEGORIES: &[&str] = &[
     "All Categories",
     "Recently Installed",
+    "Broken Entries",
     "Games",
     "Internet",
     "Multimedia",
@@ -17,12 +18,26 @@ const CATEGORIES: &[&str] = &[
     "Other",
 ];
 
+enum ProgramCtxAction {
+    Uninstall { idx: usize, silent: bool },
+    ModifyRepair(usize),
+    ScanLeftovers(usize),
+    RemoveBroken(usize),
+    Properties(usize),
+    OpenRegEdit(String),
+    OpenFolder(String),
+    OpenWebsite(String),
+    SearchOnline(String),
+    CopyReg(String),
+}
+
 pub fn show(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
 
-    // 1. Revo-Style Modern Windows 11 Command Ribbon (100% Vector Icons, Fixed 56px Row)
+    // 1. Revo-Style Modern Windows 11 Command Ribbon (100% Vector Icons)
     theme::win11_toolbar_frame().show(ui, |ui| {
-        theme::aligned_row(ui, 56.0, |ui| {
+        let mut paint_ribbon = |ui: &mut Ui, right_align_view: bool| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if theme::ribbon_tile(ui, IconKind::Uninstall, tr.ribbon_uninstall(), palette::ACCENT_WINE_BRIGHT, true).clicked() {
                 if let Some(idx) = app.selected_program_idx {
                     if let Some(prog) = app.programs.get(idx).cloned() {
@@ -62,17 +77,31 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                 export_report(app, "csv");
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (view_icon, view_lbl) = if app.program_grid_mode {
-                    (IconKind::DetailsList, tr.ribbon_details())
-                } else {
-                    (IconKind::IconsGrid, tr.ribbon_icons())
-                };
-                if theme::ribbon_tile(ui, view_icon, view_lbl, palette::TEXT_PRIMARY, false).clicked() {
-                    app.program_grid_mode = !app.program_grid_mode;
-                }
-            });
-        });
+            if theme::ribbon_tile(ui, IconKind::Terminal, tr.ribbon_export_json(), palette::ACCENT_VIOLET_SOFT, false).clicked() {
+                export_report(app, "json");
+            }
+
+            let (view_icon, view_lbl) = if app.program_grid_mode {
+                (IconKind::DetailsList, tr.ribbon_details())
+            } else {
+                (IconKind::IconsGrid, tr.ribbon_icons())
+            };
+            if right_align_view {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::ribbon_tile(ui, view_icon, view_lbl, palette::TEXT_PRIMARY, false).clicked() {
+                        app.program_grid_mode = !app.program_grid_mode;
+                    }
+                });
+            } else if theme::ribbon_tile(ui, view_icon, view_lbl, palette::TEXT_PRIMARY, false).clicked() {
+                app.program_grid_mode = !app.program_grid_mode;
+            }
+        };
+
+        if ui.available_width() >= 840.0 {
+            theme::aligned_row(ui, 56.0, |ui| paint_ribbon(ui, true));
+        } else {
+            ui.horizontal_wrapped(|ui| paint_ribbon(ui, false));
+        }
     });
 
     ui.add_space(8.0);
@@ -189,6 +218,8 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                 true
             } else if cat == "Recently Installed" {
                 p.is_recently_installed()
+            } else if cat == "Broken Entries" {
+                p.is_broken_entry
             } else {
                 p.category.eq_ignore_ascii_case(&cat)
             };
@@ -204,9 +235,15 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
             if q.is_empty() {
                 return true;
             }
+            let note_hit = app
+                .settings
+                .program_notes
+                .get(&p.display_name)
+                .is_some_and(|n| n.to_lowercase().contains(&q));
             p.display_name.to_lowercase().contains(&q)
                 || p.publisher.to_lowercase().contains(&q)
                 || p.install_location.to_lowercase().contains(&q)
+                || note_hit
         })
         .map(|(i, _)| i)
         .collect();
@@ -228,10 +265,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
         if sort_asc { ord } else { ord.reverse() }
     });
 
-    let mut trigger_scan: Option<usize> = None;
-    let mut trigger_uninstall: Option<(usize, bool)> = None;
-    let mut copy_reg: Option<String> = None;
-    let mut open_folder: Option<String> = None;
+    let mut ctx_action: Option<ProgramCtxAction> = None;
     let mut clicked_sort: Option<ProgramSortColumn> = None;
 
     let inspector_h = if app.selected_program_idx.is_some() { 66.0 } else { 0.0 };
@@ -280,11 +314,15 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                                                     ui.add_space(5.0);
                                                     ui.add(egui::Label::new(RichText::new(&prog.display_name).size(12.0).strong().color(Color32::WHITE)).truncate())
                                                         .on_hover_text(&prog.display_name);
-                                                    ui.label(
-                                                        RichText::new(format!("{} • {}", prog.size_display(), prog.arch_display()))
-                                                            .size(10.5)
-                                                            .color(palette::TEXT_MUTED),
-                                                    );
+                                                    if prog.is_broken_entry {
+                                                        paint_broken_chip(ui, tr.badge_broken());
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(format!("{} • {}", prog.size_display(), prog.arch_display()))
+                                                                .size(10.5)
+                                                                .color(palette::TEXT_MUTED),
+                                                        );
+                                                    }
                                                 });
                                             })
                                             .response
@@ -298,8 +336,12 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                             }
                             if click.double_clicked() {
                                 app.selected_program_idx = Some(idx);
-                                trigger_uninstall = Some((idx, false));
+                                ctx_action = Some(ProgramCtxAction::Uninstall { idx, silent: false });
                             }
+                            let prog_snap = prog.clone();
+                            click.context_menu(|ui| {
+                                show_program_context_menu(ui, tr, idx, &prog_snap, &mut ctx_action);
+                            });
                         }
                     });
                     ui.add_space(spacing);
@@ -374,6 +416,10 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                                 theme::paint_fallback_app_icon(ui, ch, 20.0);
                             }
                             ui.add_space(5.0);
+                            if prog.is_broken_entry {
+                                paint_broken_chip(ui, tr.badge_broken());
+                                ui.add_space(4.0);
+                            }
                             let col = if is_sel { Color32::WHITE } else { palette::TEXT_PRIMARY };
                             let name_resp = ui.add(egui::Label::new(RichText::new(&prog.display_name).color(col)).truncate());
                             if !prog.display_name.is_empty() {
@@ -411,32 +457,11 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                         }
                         if resp.double_clicked() {
                             app.selected_program_idx = Some(idx);
-                            trigger_uninstall = Some((idx, false));
+                            ctx_action = Some(ProgramCtxAction::Uninstall { idx, silent: false });
                         }
-                        let loc = prog.install_location.clone();
-                        let reg = prog.registry_key_path.clone();
+                        let prog_snap = prog.clone();
                         resp.context_menu(|ui| {
-                            if ui.button(tr.ctx_uninstall_deep()).clicked() {
-                                trigger_uninstall = Some((idx, false));
-                                ui.close_menu();
-                            }
-                            if ui.button(tr.ctx_quick_uninstall()).clicked() {
-                                trigger_uninstall = Some((idx, true));
-                                ui.close_menu();
-                            }
-                            if ui.button(tr.ctx_scan_leftovers_only()).clicked() {
-                                trigger_scan = Some(idx);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if !loc.is_empty() && ui.button(tr.ctx_open_install_folder()).clicked() {
-                                open_folder = Some(loc.clone());
-                                ui.close_menu();
-                            }
-                            if !reg.is_empty() && ui.button(tr.ctx_copy_reg_path()).clicked() {
-                                copy_reg = Some(reg.clone());
-                                ui.close_menu();
-                            }
+                            show_program_context_menu(ui, tr, idx, &prog_snap, &mut ctx_action);
                         });
                     });
                 });
@@ -463,6 +488,9 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&prog.display_name).strong().color(Color32::WHITE));
+                                if prog.is_broken_entry {
+                                    paint_broken_chip(ui, tr.badge_broken());
+                                }
                                 if !prog.version.is_empty() {
                                     ui.label(RichText::new(format!("v{}", prog.version)).color(palette::ACCENT_WINE_SOFT).size(12.0));
                                 }
@@ -484,17 +512,20 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::violet_icon_button(ui, IconKind::ForcedScan, tr.scan_leftovers()).clicked() {
-                                trigger_scan = Some(sel_idx);
+                                ctx_action = Some(ProgramCtxAction::ScanLeftovers(sel_idx));
+                            }
+                            if theme::icon_button(ui, IconKind::Sliders, tr.ctx_properties(), Some(palette::ACCENT_VIOLET_SOFT)).clicked() {
+                                ctx_action = Some(ProgramCtxAction::Properties(sel_idx));
                             }
                             if !prog.install_location.is_empty()
                                 && theme::icon_button(ui, IconKind::Folder, tr.open_folder(), None).clicked()
                             {
-                                open_folder = Some(prog.install_location.clone());
+                                ctx_action = Some(ProgramCtxAction::OpenFolder(prog.install_location.clone()));
                             }
                             if !prog.registry_key_path.is_empty()
                                 && theme::icon_button(ui, IconKind::Copy, tr.copy_reg(), None).clicked()
                             {
-                                copy_reg = Some(prog.registry_key_path.clone());
+                                ctx_action = Some(ProgramCtxAction::CopyReg(prog.registry_key_path.clone()));
                             }
                         });
                     });
@@ -512,7 +543,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
         && ui.ctx().input(|i| i.key_pressed(egui::Key::Delete))
     {
         if let Some(idx) = app.selected_program_idx {
-            trigger_uninstall = Some((idx, false));
+            ctx_action = Some(ProgramCtxAction::Uninstall { idx, silent: false });
         }
     }
 
@@ -525,33 +556,128 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
         }
     }
 
-    if let Some((idx, silent)) = trigger_uninstall {
-        if let Some(p) = app.programs.get(idx).cloned() {
-            app.open_uninstall_wizard(p, silent, ui.ctx().input(|i| i.time));
+    if let Some(action) = ctx_action {
+        match action {
+            ProgramCtxAction::Uninstall { idx, silent } => {
+                if let Some(p) = app.programs.get(idx).cloned() {
+                    app.open_uninstall_wizard(p, silent, ui.ctx().input(|i| i.time));
+                }
+            }
+            ProgramCtxAction::ModifyRepair(idx) => {
+                if let Some(p) = app.programs.get(idx) {
+                    let (_, msg) = programs::run_modify_or_repair(p);
+                    app.status_text = msg;
+                }
+            }
+            ProgramCtxAction::ScanLeftovers(idx) => {
+                if let Some(p) = app.programs.get(idx).cloned() {
+                    let mode = app.settings.default_scan_mode;
+                    let now = ui.ctx().input(|i| i.time);
+                    app.spawn_scan_leftovers_full(
+                        p.display_name,
+                        p.publisher,
+                        p.install_location,
+                        p.registry_key_path,
+                        p.uninstall_string,
+                        mode,
+                        now,
+                    );
+                }
+            }
+            ProgramCtxAction::RemoveBroken(idx) => {
+                if let Some(p) = app.programs.get(idx).cloned() {
+                    app.confirm_dialog = Some(ConfirmAction::RemoveBrokenEntry { program: p });
+                }
+            }
+            ProgramCtxAction::Properties(idx) => {
+                if let Some(p) = app.programs.get(idx).cloned() {
+                    app.open_program_properties(p, ui.ctx().input(|i| i.time));
+                }
+            }
+            ProgramCtxAction::OpenRegEdit(reg) => {
+                let _ = system_tools::open_in_regedit(&reg);
+            }
+            ProgramCtxAction::OpenFolder(folder) => {
+                system_tools::open_in_explorer(&folder, false);
+            }
+            ProgramCtxAction::OpenWebsite(url) => {
+                let _ = system_tools::open_url(&url);
+            }
+            ProgramCtxAction::SearchOnline(query) => {
+                let _ = system_tools::open_web_search(&query);
+            }
+            ProgramCtxAction::CopyReg(reg) => {
+                ui.ctx().copy_text(reg.clone());
+                app.status_text = tr.copied_reg_path(&reg);
+            }
         }
     }
-    if let Some(idx) = trigger_scan {
-        if let Some(p) = app.programs.get(idx).cloned() {
-            let mode = app.settings.default_scan_mode;
-            let now = ui.ctx().input(|i| i.time);
-            app.spawn_scan_leftovers_full(
-                p.display_name,
-                p.publisher,
-                p.install_location,
-                p.registry_key_path,
-                p.uninstall_string,
-                mode,
-                now,
-            );
-        }
+}
+
+fn show_program_context_menu(
+    ui: &mut Ui,
+    tr: crate::i18n::Tr,
+    idx: usize,
+    prog: &ghost_core::models::InstalledProgram,
+    action: &mut Option<ProgramCtxAction>,
+) {
+    if ui.button(tr.ctx_uninstall_deep()).clicked() {
+        *action = Some(ProgramCtxAction::Uninstall { idx, silent: false });
+        ui.close_menu();
     }
-    if let Some(folder) = open_folder {
-        system_tools::open_in_explorer(&folder, false);
+    if ui.button(tr.ctx_quick_uninstall()).clicked() {
+        *action = Some(ProgramCtxAction::Uninstall { idx, silent: true });
+        ui.close_menu();
     }
-    if let Some(reg) = copy_reg {
-        ui.ctx().copy_text(reg.clone());
-        app.status_text = tr.copied_reg_path(&reg);
+    if !prog.modify_path.is_empty() && ui.button(tr.ctx_modify_repair()).clicked() {
+        *action = Some(ProgramCtxAction::ModifyRepair(idx));
+        ui.close_menu();
     }
+    if ui.button(tr.ctx_scan_leftovers_only()).clicked() {
+        *action = Some(ProgramCtxAction::ScanLeftovers(idx));
+        ui.close_menu();
+    }
+    if prog.is_broken_entry && ui.button(tr.ctx_remove_broken_entry()).clicked() {
+        *action = Some(ProgramCtxAction::RemoveBroken(idx));
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button(tr.ctx_properties()).clicked() {
+        *action = Some(ProgramCtxAction::Properties(idx));
+        ui.close_menu();
+    }
+    if !prog.registry_key_path.is_empty() && ui.button(tr.ctx_open_in_regedit()).clicked() {
+        *action = Some(ProgramCtxAction::OpenRegEdit(prog.registry_key_path.clone()));
+        ui.close_menu();
+    }
+    if !prog.install_location.is_empty() && ui.button(tr.ctx_open_install_folder()).clicked() {
+        *action = Some(ProgramCtxAction::OpenFolder(prog.install_location.clone()));
+        ui.close_menu();
+    }
+    if !prog.url_info_about.is_empty() && ui.button(tr.ctx_open_website()).clicked() {
+        *action = Some(ProgramCtxAction::OpenWebsite(prog.url_info_about.clone()));
+        ui.close_menu();
+    }
+    if !prog.display_name.is_empty() && ui.button(tr.ctx_search_online()).clicked() {
+        *action = Some(ProgramCtxAction::SearchOnline(prog.display_name.clone()));
+        ui.close_menu();
+    }
+    if !prog.registry_key_path.is_empty() && ui.button(tr.ctx_copy_reg_path()).clicked() {
+        *action = Some(ProgramCtxAction::CopyReg(prog.registry_key_path.clone()));
+        ui.close_menu();
+    }
+}
+
+fn paint_broken_chip(ui: &mut Ui, label: &str) {
+    let col = palette::WARNING;
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 32))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 125)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).color(col).size(9.5).strong());
+        });
 }
 
 fn export_report(app: &mut GhostApp, fmt: &str) {

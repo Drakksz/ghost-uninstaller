@@ -4,7 +4,14 @@ use crate::theme::{self, palette, CONTROL_HEIGHT};
 use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use ghost_core::autorun;
+use ghost_core::models::AutorunSourceKind;
 use ghost_core::system_tools;
+
+enum AutorunCtxAction {
+    OpenRegEdit(String),
+    OpenFile(String),
+    CopyCommand(String),
+}
 
 pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
@@ -119,6 +126,7 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
         .selected_autorun_idx
         .and_then(|idx| app.autoruns.get(idx))
         .is_some_and(|e| !e.executable_path.is_empty());
+    let has_invalid = app.autoruns.iter().any(|a| !a.file_exists);
 
     theme::win11_toolbar_frame().show(ui, |ui| {
         theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
@@ -151,8 +159,18 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
                     }
                 }
             });
+            ui.add_enabled_ui(has_invalid, |ui| {
+                if theme::icon_button(ui, IconKind::Warning, tr.btn_remove_invalid_autoruns(), Some(palette::WARNING)).clicked() {
+                    let broken: Vec<_> = app.autoruns.iter().filter(|a| !a.file_exists).cloned().collect();
+                    for entry in broken {
+                        let _ = autorun::delete_entry(&entry);
+                    }
+                    app.selected_autorun_idx = None;
+                    app.spawn_load_autoruns();
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                theme::fluent_search_box(ui, &mut app.autorun_search, tr.search_autorun_hint(), 240.0);
+                theme::fluent_search_box(ui, &mut app.autorun_search, tr.search_autorun_hint(), 220.0);
             });
         });
     });
@@ -167,13 +185,15 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
         .map(|(i, _)| i)
         .collect();
 
+    let mut ctx_action: Option<AutorunCtxAction> = None;
+
     theme::card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
             .auto_shrink([false, false])
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(88.0))
+            .column(Column::initial(92.0))
             .column(Column::initial(175.0).at_least(120.0))
             .column(Column::initial(185.0))
             .column(Column::remainder().at_least(260.0))
@@ -191,7 +211,9 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
                     row.set_selected(app.selected_autorun_idx == Some(idx));
                     let a = &app.autoruns[idx];
                     row.col(|ui| {
-                        let (lbl, col) = if a.is_enabled {
+                        let (lbl, col) = if !a.file_exists {
+                            (tr.status_invalid_file(), palette::DANGER)
+                        } else if a.is_enabled {
                             (tr.status_enabled(), palette::SUCCESS)
                         } else {
                             (tr.status_disabled(), palette::WARNING)
@@ -216,10 +238,49 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
                             r.on_hover_text(&a.command);
                         }
                     });
-                    if row.response().clicked() {
+                    let resp = row.response();
+                    if resp.clicked() {
                         app.selected_autorun_idx = Some(idx);
                     }
+                    let full_reg = if a.key_path.is_empty() {
+                        String::new()
+                    } else if matches!(a.source_kind, AutorunSourceKind::RegistryWow6432Run) {
+                        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run".to_string()
+                    } else {
+                        format!("{}\\{}", a.registry_hive, a.key_path)
+                    };
+                    let exe_path = a.executable_path.clone();
+                    let file_exists = a.file_exists;
+                    let cmd_str = a.command.clone();
+                    resp.context_menu(|ui| {
+                        if !full_reg.is_empty() && ui.button(tr.ctx_open_in_regedit()).clicked() {
+                            ctx_action = Some(AutorunCtxAction::OpenRegEdit(full_reg.clone()));
+                            ui.close_menu();
+                        }
+                        if !exe_path.is_empty() && file_exists && ui.button(tr.btn_open_file_location()).clicked() {
+                            ctx_action = Some(AutorunCtxAction::OpenFile(exe_path.clone()));
+                            ui.close_menu();
+                        }
+                        if !cmd_str.is_empty() && ui.button(tr.ctx_copy_path()).clicked() {
+                            ctx_action = Some(AutorunCtxAction::CopyCommand(cmd_str.clone()));
+                            ui.close_menu();
+                        }
+                    });
                 });
             });
     });
+
+    if let Some(action) = ctx_action {
+        match action {
+            AutorunCtxAction::OpenRegEdit(reg) => {
+                let _ = system_tools::open_in_regedit(&reg);
+            }
+            AutorunCtxAction::OpenFile(exe) => {
+                system_tools::open_in_explorer(&exe, true);
+            }
+            AutorunCtxAction::CopyCommand(cmd) => {
+                ui.ctx().copy_text(cmd);
+            }
+        }
+    }
 }

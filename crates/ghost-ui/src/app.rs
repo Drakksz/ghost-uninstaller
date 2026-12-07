@@ -9,6 +9,7 @@ use eframe::egui::{
 };
 use ghost_core::autorun;
 use ghost_core::extensions;
+use ghost_core::installer;
 use ghost_core::junk;
 use ghost_core::leftovers;
 use ghost_core::models::*;
@@ -126,13 +127,18 @@ pub enum BgEvent {
     TracksScanned(Vec<TrackCleanerItem>),
     LeftoversLoaded(Vec<LeftoverItem>),
     UninstallerFinished {
-        program: InstalledProgram,
+        program: Box<InstalledProgram>,
         message: String,
     },
     TraceFinished(Result<TraceLog, String>),
     Progress(String, f32),
     OperationDone(String, OperationResult),
     SimpleToast(String),
+    BatchUninstallDone {
+        summary: String,
+        leftovers: Vec<LeftoverItem>,
+        count: usize,
+    },
     UpdateChecked {
         silent: bool,
         result: Result<UpdateCheckOutcome, String>,
@@ -273,6 +279,8 @@ pub struct GhostApp {
 
     pub shred_queue: Vec<PathBuf>,
     pub shred_algo: ShredAlgorithm,
+    pub shred_running: bool,
+    pub shred_cancel: Arc<AtomicBool>,
 
     pub windows_tools: Vec<WindowsToolItem>,
     pub tools_category_filter: String,
@@ -282,6 +290,10 @@ pub struct GhostApp {
 
     pub uninstall_wizard: Option<UninstallWizardState>,
     pub leftover_modal: LeftoverModalState,
+    pub properties_program: Option<InstalledProgram>,
+    pub properties_opened_at: f64,
+    pub properties_note_buf: String,
+    pub exclusions_reg_input: String,
     pub hunter: HunterState,
     pub confirm_dialog: Option<ConfirmAction>,
     pub confirm_opened_at: f64,
@@ -302,6 +314,7 @@ pub struct GhostApp {
 
 pub enum ConfirmAction {
     BatchUninstall { programs: Vec<InstalledProgram> },
+    RemoveBrokenEntry { program: InstalledProgram },
     RemoveWinApp { app: WindowsAppPackage, delete_data: bool },
     RemoveExtension { ext: BrowserExtension },
     DeleteAutorun { entry: AutorunEntry },
@@ -310,6 +323,7 @@ pub enum ConfirmAction {
     DeleteLeftovers,
     StartEvidenceWipe,
     ExecuteShred,
+    UninstallSelf,
 }
 
 impl GhostApp {
@@ -386,6 +400,8 @@ impl GhostApp {
             evidence_cancel: Arc::new(AtomicBool::new(false)),
             shred_queue: Vec::new(),
             shred_algo: ShredAlgorithm::DoD3Pass,
+            shred_running: false,
+            shred_cancel: Arc::new(AtomicBool::new(false)),
             windows_tools: system_tools::windows_tools_catalog(),
             tools_category_filter: "All".into(),
             backups,
@@ -393,6 +409,10 @@ impl GhostApp {
             selected_backup_idx: None,
             uninstall_wizard: None,
             leftover_modal: LeftoverModalState::default(),
+            properties_program: None,
+            properties_opened_at: 0.0,
+            properties_note_buf: String::new(),
+            exclusions_reg_input: String::new(),
             hunter: HunterState::default(),
             confirm_dialog: None,
             confirm_opened_at: 0.0,
@@ -543,6 +563,51 @@ impl GhostApp {
             let entries = autorun::get_autorun_entries();
             let _ = tx.send(BgEvent::AutorunsLoaded(entries));
         });
+    }
+
+    pub fn open_program_properties(&mut self, program: InstalledProgram, opened_at: f64) {
+        self.properties_note_buf = self
+            .settings
+            .program_notes
+            .get(&program.display_name)
+            .cloned()
+            .unwrap_or_default();
+        self.properties_program = Some(program);
+        self.properties_opened_at = opened_at;
+    }
+
+    pub fn add_folder_exclusion(&mut self, path: String) {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .settings
+            .custom_excluded_folders
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&trimmed))
+        {
+            self.settings.custom_excluded_folders.push(trimmed.clone());
+            let _ = self.store.save_settings(&self.settings);
+        }
+        self.status_text = self.tr().status_added_exclusion(&trimmed);
+    }
+
+    pub fn add_registry_exclusion(&mut self, path: String) {
+        let trimmed = path.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .settings
+            .custom_excluded_registry_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&trimmed))
+        {
+            self.settings.custom_excluded_registry_paths.push(trimmed.clone());
+            let _ = self.store.save_settings(&self.settings);
+        }
+        self.status_text = self.tr().status_added_exclusion(&trimmed);
     }
 
     pub fn open_uninstall_wizard(&mut self, program: InstalledProgram, silent: bool, opened_at: f64) {
@@ -697,7 +762,10 @@ impl GhostApp {
                 notes: msg.clone(),
             });
 
-            let _ = tx.send(BgEvent::UninstallerFinished { program, message: msg });
+            let _ = tx.send(BgEvent::UninstallerFinished {
+                program: Box::new(program),
+                message: msg,
+            });
         });
     }
 
@@ -844,6 +912,7 @@ impl GhostApp {
                         self.evidence_progress = 0.0;
                     }
                     if kind == "Shred" {
+                        self.shred_running = false;
                         self.shred_queue.clear();
                     }
                     if kind == "Junk" {
@@ -862,6 +931,35 @@ impl GhostApp {
                     self.status_text = msg;
                     self.backups = self.store.load_backups();
                     self.history = self.store.load_history();
+                }
+                BgEvent::BatchUninstallDone {
+                    summary,
+                    leftovers: found,
+                    count,
+                } => {
+                    self.busy = false;
+                    self.status_text = summary;
+                    self.backups = self.store.load_backups();
+                    self.history = self.store.load_history();
+                    if !found.is_empty() {
+                        self.leftover_modal = LeftoverModalState {
+                            open: true,
+                            opened_at: ctx.input(|i| i.time),
+                            program_name: format!("Batch ({count})"),
+                            publisher: String::new(),
+                            install_location: String::new(),
+                            registry_key_path: String::new(),
+                            uninstall_string: String::new(),
+                            scan_mode: self.settings.default_scan_mode,
+                            send_to_recycle_bin: self.settings.send_leftovers_to_recycle_bin,
+                            preloaded_trace: true,
+                            scanning: false,
+                            items: found,
+                            filter_text: String::new(),
+                            kind_tab: LeftoverFilterTab::All,
+                        };
+                    }
+                    self.spawn_load_programs();
                 }
                 BgEvent::UpdateChecked { silent, result } => {
                     self.update_checking = false;
@@ -956,6 +1054,9 @@ impl GhostApp {
                 self.tab = ActiveTab::Traced;
                 self.spawn_trace_installer(target);
             }
+            "--uninstall-self" => {
+                self.confirm_dialog = Some(ConfirmAction::UninstallSelf);
+            }
             _ => {}
         }
     }
@@ -1027,27 +1128,78 @@ impl GhostApp {
                 let tx = self.tx.clone();
                 let store = self.store.clone();
                 let lang = self.settings.language;
+                let scan_mode = self.settings.default_scan_mode;
+                let ex_dirs = self.settings.custom_excluded_folders.clone();
+                let ex_reg = self.settings.custom_excluded_registry_paths.clone();
+                let all_programs = self.programs.clone();
+                let do_backup = self.settings.create_registry_backup_before_uninstall;
                 std::thread::spawn(move || {
                     let tr_bg = Tr::new(lang);
                     let mut ok_count = 0usize;
                     let mut fail_count = 0usize;
-                    for p in programs {
+                    let mut aggregated_leftovers = Vec::new();
+                    let mut seen_paths = std::collections::HashSet::new();
+
+                    for p in &programs {
                         let _ = tx.send(BgEvent::Status(tr_bg.status_running_uninstaller(&p.display_name)));
-                        let (ok, _, msg) = programs::run_builtin_uninstaller(&p, true);
+                        if do_backup && !p.registry_key_path.is_empty() {
+                            let _ = system_tools::export_registry_backup(
+                                &store,
+                                &p.registry_key_path,
+                                &format!("BatchUninstall_{}", p.display_name),
+                            );
+                        }
+                        let (ok, _, msg) = programs::run_builtin_uninstaller(p, true);
                         if ok { ok_count += 1; } else { fail_count += 1; }
+
+                        let found = leftovers::scan_leftovers_with_context(&leftovers::ScanContext {
+                            program_name: p.display_name.clone(),
+                            publisher: (!p.publisher.is_empty()).then(|| p.publisher.clone()),
+                            install_location: (!p.install_location.is_empty()).then(|| p.install_location.clone()),
+                            registry_key_path: (!p.registry_key_path.is_empty()).then(|| p.registry_key_path.clone()),
+                            uninstall_string: (!p.uninstall_string.is_empty()).then(|| p.uninstall_string.clone()),
+                            other_installed_programs: all_programs.clone(),
+                            mode: scan_mode,
+                            custom_excluded_folders: ex_dirs.clone(),
+                            custom_excluded_registry: ex_reg.clone(),
+                        });
+                        for item in found {
+                            if seen_paths.insert(item.path.to_lowercase()) {
+                                aggregated_leftovers.push(item);
+                            }
+                        }
+
                         store.append_history(UninstallHistoryEntry {
                             id: short_id(),
                             timestamp_utc: Utc::now(),
-                            program_name: p.display_name,
-                            publisher: p.publisher,
+                            program_name: p.display_name.clone(),
+                            publisher: p.publisher.clone(),
                             action_type: "Batch Uninstall".into(),
                             leftovers_removed: 0,
                             bytes_freed: 0,
                             notes: msg,
                         });
                     }
-                    let _ = tx.send(BgEvent::SimpleToast(tr_bg.status_batch_finished(ok_count, fail_count)));
+                    let summary = if aggregated_leftovers.is_empty() {
+                        tr_bg.status_batch_finished(ok_count, fail_count)
+                    } else {
+                        tr_bg.status_batch_leftovers_summary(ok_count, fail_count, aggregated_leftovers.len())
+                    };
+                    let _ = tx.send(BgEvent::BatchUninstallDone {
+                        summary,
+                        leftovers: aggregated_leftovers,
+                        count,
+                    });
                 });
+            }
+            ConfirmAction::RemoveBrokenEntry { program } => {
+                let (ok, msg) = programs::remove_uninstall_entry_only(&self.store, &program);
+                self.status_text = msg;
+                self.backups = self.store.load_backups();
+                self.history = self.store.load_history();
+                if ok {
+                    self.spawn_load_programs();
+                }
             }
             ConfirmAction::RemoveWinApp { app, delete_data } => {
                 self.busy = true;
@@ -1104,10 +1256,11 @@ impl GhostApp {
                 self.busy = true;
                 self.status_text = tr.status_cleaning_junk().into();
                 let items = self.junk_items.clone();
+                let use_recycle = self.settings.send_leftovers_to_recycle_bin;
                 let tx = self.tx.clone();
                 let store = self.store.clone();
                 std::thread::spawn(move || {
-                    let res = junk::clean_junk_files(&items, false);
+                    let res = junk::clean_junk_files(&items, use_recycle);
                     store.append_history(UninstallHistoryEntry {
                         id: short_id(),
                         timestamp_utc: Utc::now(),
@@ -1156,8 +1309,17 @@ impl GhostApp {
 
                 std::thread::spawn(move || {
                     if auto_backup {
-                        if let Some(first_reg) = items.iter().find(|i| i.selected && i.kind == LeftoverKind::RegistryKey) {
-                            let _ = system_tools::export_registry_backup(&store, &first_reg.path, &format!("PreClean_{prog_name}"));
+                        let reg_keys: Vec<String> = items
+                            .iter()
+                            .filter(|i| i.selected && i.kind == LeftoverKind::RegistryKey)
+                            .map(|i| i.path.clone())
+                            .collect();
+                        if !reg_keys.is_empty() {
+                            let _ = system_tools::export_multiple_registry_backups(
+                                &store,
+                                &reg_keys,
+                                &format!("PreClean_{prog_name}"),
+                            );
                         }
                     }
                     let res = leftovers::delete_leftovers(&items, use_recycle, true);
@@ -1194,11 +1356,14 @@ impl GhostApp {
             ConfirmAction::ExecuteShred => {
                 let paths = self.shred_queue.clone();
                 let algo = self.shred_algo;
+                self.shred_cancel.store(false, Ordering::Relaxed);
+                let cancel = Arc::clone(&self.shred_cancel);
+                self.shred_running = true;
                 self.busy = true;
                 let tx = self.tx.clone();
                 let store = self.store.clone();
                 std::thread::spawn(move || {
-                    let res = shredder::shred_paths(&paths, algo, None, |msg, pct| {
+                    let res = shredder::shred_paths(&paths, algo, Some(&cancel), |msg, pct| {
                         let _ = tx.send(BgEvent::Progress(msg, pct));
                     });
                     store.append_history(UninstallHistoryEntry {
@@ -1214,6 +1379,15 @@ impl GhostApp {
                     let _ = tx.send(BgEvent::OperationDone("Shred".into(), res));
                 });
             }
+            ConfirmAction::UninstallSelf => match installer::uninstall_self() {
+                Ok(msg) => {
+                    self.status_text = msg;
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    self.status_text = err;
+                }
+            },
         }
     }
 }
@@ -1249,6 +1423,8 @@ impl eframe::App for GhostApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.confirm_dialog.is_some() {
                 self.confirm_dialog = None;
+            } else if self.properties_program.is_some() {
+                self.properties_program = None;
             } else if self.update_modal_open && !self.update_downloading {
                 self.update_modal_open = false;
             } else if self.leftover_modal.open && !self.leftover_modal.scanning {
@@ -1465,6 +1641,9 @@ impl eframe::App for GhostApp {
         // Compact Full-Width Leftover Review Modal (with Win11 Fluent motion)
         views::leftover_modal::show(self, ctx);
 
+        // Program Properties & Personal Notes Modal (with Win11 Fluent motion)
+        self.show_properties_modal(ctx);
+
         // GitHub Auto-Updater Modal (with Win11 Fluent motion)
         self.show_update_modal(ctx);
 
@@ -1547,6 +1726,200 @@ impl GhostApp {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn show_properties_modal(&mut self, ctx: &egui::Context) {
+        let Some(prog) = self.properties_program.clone() else {
+            return;
+        };
+
+        let tr = self.tr();
+        let eased = theme::modal_motion_progress(ctx, self.properties_opened_at);
+        let y_offset = theme::modal_glide_offset(eased);
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 100.0).clamp(500.0, 620.0);
+        let icon_tex = self.program_icons.get(&prog.registry_key_path).and_then(|o| o.as_ref()).cloned();
+
+        theme::paint_modal_scrim(ctx, "ghost_props_scrim", egui::Order::Middle, eased);
+
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut save_note = false;
+        let mut open_reg = false;
+        let mut open_dir = false;
+        let mut open_web = false;
+        let mut search_web = false;
+
+        egui::Window::new(tr.props_modal_title(&prog.display_name))
+            .id(egui::Id::new("ghost_program_properties_modal"))
+            .order(egui::Order::Middle)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(screen.shrink(16.0))
+            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
+            .min_width(modal_w)
+            .max_width(modal_w)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(0.28 + 0.72 * eased);
+                let inner_w = (modal_w - 24.0).max(460.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                theme::paint_modal_accent_bar(ui, eased);
+                ui.add_space(8.0);
+
+                // Identity header
+                Frame::new()
+                    .fill(palette::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0, palette::BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        theme::aligned_row(ui, 40.0, |ui| {
+                            if let Some(ref tex) = icon_tex {
+                                ui.add(egui::Image::new(tex).fit_to_exact_size(vec2(34.0, 34.0)));
+                            } else {
+                                theme::paint_fallback_app_icon(ui, prog.display_name.chars().next().unwrap_or('A'), 34.0);
+                            }
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&prog.display_name).strong().size(14.5).color(Color32::WHITE),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if prog.is_broken_entry {
+                                        theme::pill_badge(ui, tr.badge_broken(), palette::WARNING);
+                                    }
+                                });
+                                let subtitle = format!(
+                                    "{} • {} • {}",
+                                    if prog.publisher.is_empty() { "—" } else { &prog.publisher },
+                                    prog.size_display(),
+                                    prog.arch_display()
+                                );
+                                ui.label(RichText::new(subtitle).size(11.5).color(palette::TEXT_SECONDARY));
+                            });
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                // Metadata grid
+                theme::card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::Grid::new("props_meta_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            let val_w = (inner_w - 175.0).max(240.0);
+                            let rows: [(&str, &str); 9] = [
+                                (tr.props_field_publisher(), if prog.publisher.is_empty() { "—" } else { &prog.publisher }),
+                                (tr.props_field_version(), if prog.version.is_empty() { "—" } else { &prog.version }),
+                                (tr.props_field_install_date(), prog.install_date.as_deref().unwrap_or("—")),
+                                (tr.props_field_size(), &prog.size_display()),
+                                (tr.props_field_location(), if prog.install_location.is_empty() { "—" } else { &prog.install_location }),
+                                (tr.props_field_uninstall(), if prog.uninstall_string.is_empty() { "—" } else { &prog.uninstall_string }),
+                                (tr.props_field_modify(), if prog.modify_path.is_empty() { "—" } else { &prog.modify_path }),
+                                (tr.props_field_registry(), if prog.registry_key_path.is_empty() { "—" } else { &prog.registry_key_path }),
+                                (tr.props_field_website(), if prog.url_info_about.is_empty() { "—" } else { &prog.url_info_about }),
+                            ];
+                            for (lbl, val) in rows {
+                                ui.label(RichText::new(lbl).size(11.5).color(palette::TEXT_MUTED));
+                                ui.allocate_ui(vec2(val_w, 18.0), |ui| {
+                                    let resp = ui.add(
+                                        egui::Label::new(RichText::new(val).size(11.5).color(palette::TEXT_PRIMARY))
+                                            .truncate(),
+                                    );
+                                    if val != "—" {
+                                        resp.on_hover_text(val);
+                                    }
+                                });
+                                ui.end_row();
+                            }
+                        });
+                });
+
+                ui.add_space(8.0);
+
+                // Personal Note editor
+                theme::card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.label(RichText::new(tr.props_field_notes()).strong().size(12.0).color(palette::ACCENT_WINE_SOFT));
+                    ui.add_space(4.0);
+                    theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
+                        let edit_w = (ui.available_width() - 108.0).max(200.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.properties_note_buf)
+                                .hint_text(tr.props_notes_hint())
+                                .desired_width(edit_w)
+                                .min_size(vec2(edit_w, theme::CONTROL_HEIGHT))
+                                .vertical_align(Align::Center),
+                        );
+                        if theme::violet_icon_button(ui, IconKind::Check, tr.props_btn_save_note()).clicked() {
+                            save_note = true;
+                        }
+                    });
+                });
+
+                ui.add_space(10.0);
+                theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
+                    if !prog.registry_key_path.is_empty()
+                        && theme::icon_button(ui, IconKind::Tools, tr.ctx_open_in_regedit(), Some(palette::ACCENT_VIOLET_SOFT)).clicked()
+                    {
+                        open_reg = true;
+                    }
+                    if !prog.install_location.is_empty()
+                        && theme::icon_button(ui, IconKind::Folder, tr.open_folder(), None).clicked()
+                    {
+                        open_dir = true;
+                    }
+                    if !prog.url_info_about.is_empty()
+                        && theme::icon_button(ui, IconKind::ExternalLink, tr.ctx_open_website(), None).clicked()
+                    {
+                        open_web = true;
+                    }
+                    if theme::secondary_button(ui, tr.ctx_search_online()).clicked() {
+                        search_web = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::secondary_button(ui, tr.btn_close()).clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if !open || close_clicked {
+            self.properties_program = None;
+        }
+        if save_note {
+            let trimmed = self.properties_note_buf.trim().to_string();
+            if trimmed.is_empty() {
+                self.settings.program_notes.remove(&prog.display_name);
+            } else {
+                self.settings.program_notes.insert(prog.display_name.clone(), trimmed);
+            }
+            let _ = self.store.save_settings(&self.settings);
+            self.status_text = tr.status_note_saved(&prog.display_name);
+        }
+        if open_reg {
+            let (_, msg) = system_tools::open_in_regedit(&prog.registry_key_path);
+            self.status_text = msg;
+        }
+        if open_dir {
+            system_tools::open_in_explorer(&prog.install_location, false);
+        }
+        if open_web {
+            system_tools::open_url(&prog.url_info_about);
+        }
+        if search_web {
+            system_tools::open_web_search(&prog.display_name);
         }
     }
 
@@ -1701,6 +2074,11 @@ impl GhostApp {
                 tr.confirm_batch_body(programs.len()),
                 true,
             ),
+            ConfirmAction::RemoveBrokenEntry { program } => (
+                tr.confirm_remove_broken_title(),
+                tr.confirm_remove_broken_body(&program.display_name),
+                true,
+            ),
             ConfirmAction::RemoveWinApp { app, .. } => (
                 tr.confirm_winapp_title(),
                 tr.confirm_winapp_body(&app.name, &app.package_full_name),
@@ -1741,6 +2119,11 @@ impl GhostApp {
             ConfirmAction::ExecuteShred => (
                 tr.confirm_shred_title(),
                 tr.confirm_shred_body(self.shred_queue.len(), self.shred_algo),
+                true,
+            ),
+            ConfirmAction::UninstallSelf => (
+                tr.confirm_uninstall_self_title(),
+                tr.confirm_uninstall_self_body().to_string(),
                 true,
             ),
         };

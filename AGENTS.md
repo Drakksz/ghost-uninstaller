@@ -18,7 +18,7 @@ This document defines the multi-agent workflow, architecture, Windows 11 Obsidia
 
 ```text
 ghost-uninstaller/
-├── Cargo.toml                 # Workspace (ghost-core + ghost-ui only; no CLI binary)
+├── Cargo.toml                 # Workspace (ghost-core + ghost-ui + ghost-setup native Win11 GUI installer; no CLI)
 ├── AGENTS.md                  # Self-audit rules, invariants & architecture guide
 ├── README.md                  # GitHub documentation (EN & PT-BR overview)
 ├── LICENSE                    # MIT License

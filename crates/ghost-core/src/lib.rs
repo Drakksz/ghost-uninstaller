@@ -1,5 +1,6 @@
 pub mod autorun;
 pub mod extensions;
+pub mod installer;
 pub mod junk;
 pub mod leftovers;
 pub mod models;

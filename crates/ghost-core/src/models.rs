@@ -134,6 +134,16 @@ pub struct InstalledProgram {
     pub uninstall_string: String,
     pub quiet_uninstall_string: String,
     pub display_icon: String,
+    #[serde(default)]
+    pub modify_path: String,
+    #[serde(default)]
+    pub url_info_about: String,
+    #[serde(default)]
+    pub help_link: String,
+    #[serde(default)]
+    pub comments: String,
+    #[serde(default)]
+    pub is_broken_entry: bool,
     pub estimated_size_kb: u64,
     pub registry_key_path: String,
     pub registry_hive: String,
@@ -358,6 +368,8 @@ pub struct AppSettings {
     pub custom_excluded_registry_paths: Vec<String>,
     pub custom_junk_patterns: Vec<String>,
     pub custom_program_groups: HashMap<String, String>,
+    #[serde(default)]
+    pub program_notes: HashMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -385,6 +397,7 @@ impl Default for AppSettings {
                 "Thumbs.db".into(),
             ],
             custom_program_groups: HashMap::new(),
+            program_notes: HashMap::new(),
         }
     }
 }

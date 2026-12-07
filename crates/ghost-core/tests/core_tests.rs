@@ -1,3 +1,4 @@
+use ghost_core::installer::{create_shortcut, default_install_dir};
 use ghost_core::junk::{matches_any_wildcard, wildcard_match};
 use ghost_core::leftovers::{
     extract_pwa_app_id, extract_search_tokens, is_browser_web_app, is_protected_folder_path,
@@ -10,11 +11,13 @@ use ghost_core::models::{
 };
 use ghost_core::programs::{
     classify_program, deduplicate_programs, export_programs, get_installed_programs,
-    split_command_line,
+    is_entry_broken, remove_uninstall_entry_only, run_modify_or_repair, split_command_line,
 };
 use ghost_core::shredder::{shred_paths, shred_single_file};
 use ghost_core::store::AppDataStore;
-use ghost_core::system_tools::windows_tools_catalog;
+use ghost_core::system_tools::{
+    encode_url_query, is_safe_web_url, open_url, open_web_search, windows_tools_catalog,
+};
 use ghost_core::tracer::{begin_trace, finalize_trace};
 use ghost_core::updater::{
     is_newer_version, is_trusted_github_https_url, parse_semver, parse_sha256sums_for_asset,
@@ -136,6 +139,11 @@ fn test_program_classification_and_exports() {
         uninstall_string: String::new(),
         quiet_uninstall_string: String::new(),
         display_icon: String::new(),
+        modify_path: String::new(),
+        url_info_about: String::new(),
+        help_link: String::new(),
+        comments: String::new(),
+        is_broken_entry: false,
         estimated_size_kb: 2048,
         registry_key_path: r"HKCU\SOFTWARE\GhostDemo".into(),
         registry_hive: "HKCU".into(),
@@ -255,6 +263,11 @@ fn make_test_program(
         uninstall_string: uninstall_string.into(),
         quiet_uninstall_string: String::new(),
         display_icon: display_icon.into(),
+        modify_path: String::new(),
+        url_info_about: String::new(),
+        help_link: String::new(),
+        comments: String::new(),
+        is_broken_entry: false,
         estimated_size_kb,
         registry_key_path: format!(r"{hive}\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{id}"),
         registry_hive: hive.into(),
@@ -894,4 +907,136 @@ fn test_updater_semver_and_sha256_and_checksums() {
         "https://github.com:8443/Drakksz/ghost-uninstaller"
     ));
     assert!(!is_trusted_github_https_url("https://[::1]/ghost.exe"));
+}
+
+#[test]
+fn test_is_entry_broken_and_program_helpers() {
+    // Missing install dir AND missing uninstaller exe -> broken
+    assert!(is_entry_broken(
+        r"C:\__GhostMissingDir_99999__",
+        r#""C:\__GhostMissingDir_99999__\unins000.exe" /SILENT"#,
+        "",
+    ));
+    // Empty install dir + missing uninstaller exe -> broken
+    assert!(is_entry_broken(
+        "",
+        r"C:\__GhostMissingDir_99999__\uninstall.exe",
+        "",
+    ));
+    // System / package-manager hosts must NEVER be flagged as broken
+    assert!(!is_entry_broken(
+        r"C:\__GhostMissingDir_99999__",
+        "MsiExec.exe /X{12345678-1234-1234-1234-1234567890AB}",
+        "",
+    ));
+    assert!(!is_entry_broken(
+        "",
+        r#""C:\Program Files (x86)\Steam\steam.exe" steam://uninstall/1091500"#,
+        "",
+    ));
+    assert!(!is_entry_broken(
+        "",
+        "winget uninstall --id Acme.Tool",
+        "",
+    ));
+    assert!(!is_entry_broken(
+        "",
+        "rundll32.exe setupapi.dll,InstallHinfSection",
+        "",
+    ));
+    // Existing uninstaller exe (e.g. regedit.exe) -> NOT broken
+    assert!(!is_entry_broken(
+        r"C:\__GhostMissingDir_99999__",
+        r"C:\Windows\regedit.exe",
+        "",
+    ));
+    // Existing install directory -> NOT broken
+    assert!(!is_entry_broken(
+        r"C:\Windows",
+        r"C:\__GhostMissingDir_99999__\unins000.exe",
+        "",
+    ));
+
+    // Safety guard on remove_uninstall_entry_only & run_modify_or_repair
+    let dir = TempDir::new().unwrap();
+    let store = AppDataStore::new(Some(dir.path().to_path_buf()));
+    let mut protected_prog = make_test_program(
+        "bad",
+        "ProtectedKey",
+        "1.0",
+        "Microsoft",
+        "",
+        "",
+        "",
+        0,
+        "HKLM",
+        true,
+    );
+    protected_prog.registry_key_path = r"HKLM\SOFTWARE\Microsoft\Windows".into();
+    let (ok, _) = remove_uninstall_entry_only(&store, &protected_prog);
+    assert!(!ok, "remove_uninstall_entry_only must refuse non-Uninstall keys");
+
+    let (mod_ok, _) = run_modify_or_repair(&protected_prog);
+    assert!(!mod_ok, "run_modify_or_repair must fail gracefully when modify_path is empty");
+}
+
+#[test]
+fn test_web_url_validation_and_query_encoding() {
+    // Safe URL validation
+    assert!(is_safe_web_url("https://github.com/Drakksz/ghost-uninstaller"));
+    assert!(is_safe_web_url("http://example.com/help?lang=en"));
+
+    // Must reject dangerous protocols & shell metacharacters without launching anything
+    assert!(!open_url("javascript:alert(1)"));
+    assert!(!open_url("file:///C:/Windows/System32/calc.exe"));
+    assert!(!open_url("ms-msdt:/id PCWDiagnostic"));
+    assert!(!open_url("https://example.com/a&calc.exe"));
+    assert!(!open_url("https://example.com/a|dir"));
+    assert!(!open_url("https://example.com/a^b"));
+    assert!(!open_url("https://example.com/a\"b"));
+    assert!(!open_url("https://example.com/a\ncalc.exe"));
+    assert!(!open_url("https://"));
+    assert!(!open_web_search("   "));
+
+    // Query encoding checks
+    assert_eq!(encode_url_query("Ghost Uninstaller"), "Ghost+Uninstaller");
+    assert_eq!(
+        encode_url_query("Visual C++ 2022 & SDK"),
+        "Visual+C%2B%2B+2022+%26+SDK"
+    );
+    assert_eq!(encode_url_query("app_v1.2-beta~1"), "app_v1.2-beta~1");
+    assert!(is_safe_web_url(&format!(
+        "https://www.google.com/search?q={}",
+        encode_url_query("Visual C++ & \"Test\" | Pipe")
+    )));
+}
+
+#[test]
+fn test_installer_default_dirs_and_shortcut_creation() {
+    let per_user = default_install_dir(false);
+    assert_eq!(
+        per_user.file_name().and_then(|s| s.to_str()),
+        Some("Ghost Uninstaller")
+    );
+    assert!(per_user.to_string_lossy().to_lowercase().contains("programs"));
+
+    let all_users = default_install_dir(true);
+    assert_eq!(
+        all_users.file_name().and_then(|s| s.to_str()),
+        Some("Ghost Uninstaller")
+    );
+    assert!(all_users.to_string_lossy().to_lowercase().contains("program files"));
+
+    // Isolated shortcut creation inside TempDir
+    let dir = TempDir::new().unwrap();
+    let lnk = dir.path().join("Ghost Uninstaller.lnk");
+    create_shortcut(
+        &lnk,
+        Path::new(r"C:\Windows\regedit.exe"),
+        Path::new(r"C:\Windows"),
+        "Ghost Uninstaller Test Shortcut",
+    )
+    .expect("create_shortcut should produce a valid .lnk in TempDir");
+    assert!(lnk.is_file());
+    assert!(fs::metadata(&lnk).unwrap().len() > 64);
 }

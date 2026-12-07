@@ -2,6 +2,7 @@ use crate::app::GhostApp;
 use crate::icons::{self, IconKind};
 use crate::theme::{self, palette};
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, ViewportBuilder, ViewportId};
+use ghost_core::autorun;
 use ghost_core::system_tools;
 use ghost_core::win32;
 
@@ -14,7 +15,7 @@ pub fn show_hunter_viewport(app: &mut GhostApp, ctx: &egui::Context) {
     let id = ViewportId::from_hash_of("ghost_hunter_reticle");
     let builder = ViewportBuilder::default()
         .with_title(tr.hunter_window_title())
-        .with_inner_size([340.0, 218.0])
+        .with_inner_size([360.0, 250.0])
         .with_decorations(false)
         .with_always_on_top()
         .with_transparent(true)
@@ -25,6 +26,8 @@ pub fn show_hunter_viewport(app: &mut GhostApp, ctx: &egui::Context) {
     let mut trigger_forced: Option<(String, String)> = None;
     let mut trigger_kill: Option<u32> = None;
     let mut trigger_open: Option<String> = None;
+    let mut trigger_stop_autorun: Option<String> = None;
+    let mut trigger_search: Option<String> = None;
 
     ctx.show_viewport_immediate(id, builder, |vctx, _class| {
         theme::apply_obsidian_theme(vctx);
@@ -134,6 +137,21 @@ pub fn show_hunter_viewport(app: &mut GhostApp, ctx: &egui::Context) {
                         if !t.executable_path.is_empty() && theme::secondary_button(ui, tr.open_folder()).clicked() {
                             trigger_open = Some(t.executable_path.clone());
                         }
+                        if !t.executable_path.is_empty()
+                            && theme::icon_button(ui, IconKind::Autorun, tr.hunter_stop_autorun(), Some(palette::WARNING)).clicked()
+                        {
+                            trigger_stop_autorun = Some(t.executable_path.clone());
+                        }
+                        if theme::icon_button(ui, IconKind::Search, tr.ctx_search_online(), Some(palette::ACCENT_VIOLET_SOFT)).clicked() {
+                            let q = t
+                                .matched_program
+                                .as_ref()
+                                .map(|m| m.display_name.clone())
+                                .unwrap_or_else(|| t.process_name.clone());
+                            if !q.is_empty() {
+                                trigger_search = Some(q);
+                            }
+                        }
                     });
                 }
             });
@@ -160,5 +178,12 @@ pub fn show_hunter_viewport(app: &mut GhostApp, ctx: &egui::Context) {
     }
     if let Some(exe) = trigger_open {
         system_tools::open_in_explorer(&exe, true);
+    }
+    if let Some(exe) = trigger_stop_autorun {
+        let (_, msg) = autorun::disable_by_executable(&exe);
+        app.status_text = msg;
+    }
+    if let Some(query) = trigger_search {
+        let _ = system_tools::open_web_search(&query);
     }
 }

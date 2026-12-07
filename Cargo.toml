@@ -3,10 +3,11 @@ resolver = "2"
 members = [
     "crates/ghost-core",
     "crates/ghost-ui",
+    "crates/ghost-setup",
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Drakksz", "Ghost Uninstaller Contributors"]

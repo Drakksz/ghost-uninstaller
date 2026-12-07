@@ -400,6 +400,7 @@ impl Tr {
         match (self.0, key) {
             (Language::PtBr, "All Categories") => "Todas Categorias",
             (Language::PtBr, "Recently Installed") => "Recém-Instalados",
+            (Language::PtBr, "Broken Entries") => "Entradas Quebradas",
             (Language::PtBr, "Games") => "Jogos",
             (Language::PtBr, "Internet") => "Internet",
             (Language::PtBr, "Multimedia") => "Multimídia",
@@ -408,6 +409,7 @@ impl Tr {
             (Language::PtBr, "Other") => "Outros",
             (_, "All Categories") => "All Categories",
             (_, "Recently Installed") => "Recently Installed",
+            (_, "Broken Entries") => "Broken Entries",
             (_, "Games") => "Games",
             (_, "Internet") => "Internet",
             (_, "Multimedia") => "Multimedia",
@@ -2061,5 +2063,215 @@ impl Tr {
 
     pub fn updates_notes_empty(&self) -> &'static str {
         self.pick("No release notes provided.", "Sem notas de lançamento.")
+    }
+
+    // -------------------------------------------------------------------------
+    // Revo Pro Parity Upgrades: Properties, RegEdit, Broken Entries, Exclusions,
+    // Autorun Invalid, Hunter Stop-Autorun, Shredder Cancel, Self-Uninstall
+    // -------------------------------------------------------------------------
+
+    pub fn badge_broken(&self) -> &'static str {
+        self.pick("BROKEN", "QUEBRADO")
+    }
+
+    pub fn ctx_modify_repair(&self) -> &'static str {
+        self.pick("Modify / Repair", "Modificar / Reparar")
+    }
+
+    pub fn ctx_remove_broken_entry(&self) -> &'static str {
+        self.pick("Remove Broken Entry Only", "Remover Apenas Entrada Quebrada")
+    }
+
+    pub fn ctx_properties(&self) -> &'static str {
+        self.pick("Properties & Notes...", "Propriedades e Notas...")
+    }
+
+    pub fn ctx_open_in_regedit(&self) -> &'static str {
+        self.pick("Open in Registry Editor", "Abrir no Editor do Registro")
+    }
+
+    pub fn ctx_open_website(&self) -> &'static str {
+        self.pick("Open Publisher Website", "Abrir Site do Editor")
+    }
+
+    pub fn ctx_search_online(&self) -> &'static str {
+        self.pick("Search Online", "Pesquisar Online")
+    }
+
+    pub fn ctx_add_to_exclusions(&self) -> &'static str {
+        self.pick("Add to Exclusions", "Adicionar às Exclusões")
+    }
+
+    pub fn ctx_open_containing_folder(&self) -> &'static str {
+        self.pick("Open in Explorer", "Abrir no Explorer")
+    }
+
+    pub fn ctx_copy_path(&self) -> &'static str {
+        self.pick("Copy Path", "Copiar Caminho")
+    }
+
+    pub fn ribbon_export_json(&self) -> &'static str {
+        self.pick("Export JSON", "Exportar JSON")
+    }
+
+    pub fn props_modal_title(&self, name: &str) -> String {
+        match self.0 {
+            Language::En => format!("Properties — {name}"),
+            Language::PtBr => format!("Propriedades — {name}"),
+        }
+    }
+
+    pub fn props_field_publisher(&self) -> &'static str {
+        self.pick("Publisher:", "Editor:")
+    }
+
+    pub fn props_field_version(&self) -> &'static str {
+        self.pick("Version:", "Versão:")
+    }
+
+    pub fn props_field_install_date(&self) -> &'static str {
+        self.pick("Install Date:", "Instalado em:")
+    }
+
+    pub fn props_field_size(&self) -> &'static str {
+        self.pick("Estimated Size:", "Tamanho Estimado:")
+    }
+
+    pub fn props_field_location(&self) -> &'static str {
+        self.pick("Install Folder:", "Pasta de Instalação:")
+    }
+
+    pub fn props_field_uninstall(&self) -> &'static str {
+        self.pick("Uninstall Command:", "Comando Desinstalar:")
+    }
+
+    pub fn props_field_modify(&self) -> &'static str {
+        self.pick("Modify / Repair:", "Modificar / Reparar:")
+    }
+
+    pub fn props_field_registry(&self) -> &'static str {
+        self.pick("Registry Key:", "Chave do Registro:")
+    }
+
+    pub fn props_field_website(&self) -> &'static str {
+        self.pick("Website:", "Site:")
+    }
+
+    pub fn props_field_notes(&self) -> &'static str {
+        self.pick("Personal Note:", "Nota Pessoal:")
+    }
+
+    pub fn props_notes_hint(&self) -> &'static str {
+        self.pick("Add a personal note for this program...", "Adicione uma nota pessoal para este programa...")
+    }
+
+    pub fn props_btn_save_note(&self) -> &'static str {
+        self.pick("Save Note", "Salvar Nota")
+    }
+
+    pub fn status_note_saved(&self, name: &str) -> String {
+        match self.0 {
+            Language::En => format!("Saved note for '{name}'."),
+            Language::PtBr => format!("Nota salva para '{name}'."),
+        }
+    }
+
+    pub fn status_added_exclusion(&self, path: &str) -> String {
+        match self.0 {
+            Language::En => format!("Added to exclusions: {path}"),
+            Language::PtBr => format!("Adicionado às exclusões: {path}"),
+        }
+    }
+
+    pub fn exclusions_heading(&self) -> &'static str {
+        self.pick("Scan Exclusions Manager", "Gerenciador de Exclusões de Varredura")
+    }
+
+    pub fn exclusions_desc(&self) -> &'static str {
+        self.pick(
+            "Folders and registry paths listed here are strictly skipped by Leftover Scanner and Junk Cleaner.",
+            "Pastas e chaves de Registro listadas aqui são sempre ignoradas na busca de resíduos e arquivos inúteis.",
+        )
+    }
+
+    pub fn exclusions_folders_label(&self) -> &'static str {
+        self.pick("Excluded Folders:", "Pastas Excluídas:")
+    }
+
+    pub fn exclusions_registry_label(&self) -> &'static str {
+        self.pick("Excluded Registry Paths:", "Chaves de Registro Excluídas:")
+    }
+
+    pub fn exclusions_add_folder(&self) -> &'static str {
+        self.pick("Add Folder...", "Adicionar Pasta...")
+    }
+
+    pub fn exclusions_reg_hint(&self) -> &'static str {
+        self.pick(r"e.g. HKCU\SOFTWARE\MyKeepApp", r"ex.: HKCU\SOFTWARE\MeuApp")
+    }
+
+    pub fn exclusions_btn_add(&self) -> &'static str {
+        self.pick("Add", "Adicionar")
+    }
+
+    pub fn exclusions_empty(&self) -> &'static str {
+        self.pick("None configured.", "Nenhuma configurada.")
+    }
+
+    pub fn btn_open_rstrui(&self) -> &'static str {
+        self.pick("System Restore UI", "Restauração do Windows")
+    }
+
+    pub fn status_invalid_file(&self) -> &'static str {
+        self.pick("INVALID", "INVÁLIDO")
+    }
+
+    pub fn btn_remove_invalid_autoruns(&self) -> &'static str {
+        self.pick("Clean Invalid", "Limpar Inválidos")
+    }
+
+    pub fn hunter_stop_autorun(&self) -> &'static str {
+        self.pick("Stop Autorun", "Parar Inicializ.")
+    }
+
+    pub fn btn_cancel_shred(&self) -> &'static str {
+        self.pick("Cancel Shred", "Cancelar Trituração")
+    }
+
+    pub fn confirm_remove_broken_title(&self) -> &'static str {
+        self.pick("Remove Broken Entry", "Remover Entrada Quebrada")
+    }
+
+    pub fn confirm_remove_broken_body(&self, name: &str) -> String {
+        match self.0 {
+            Language::En => format!(
+                "Delete orphaned Uninstall registry entry for '{name}'?\n\nA .reg backup will be created automatically first."
+            ),
+            Language::PtBr => format!(
+                "Remover a entrada órfã do Registro para '{name}'?\n\nUm backup .reg será criado automaticamente antes."
+            ),
+        }
+    }
+
+    pub fn confirm_uninstall_self_title(&self) -> &'static str {
+        self.pick("Uninstall Ghost Uninstaller", "Desinstalar Ghost Uninstaller")
+    }
+
+    pub fn confirm_uninstall_self_body(&self) -> &'static str {
+        self.pick(
+            "Remove Ghost Uninstaller, its Desktop & Start Menu shortcuts, Explorer context menu, and Windows Uninstall entry?",
+            "Remover o Ghost Uninstaller, atalhos da Área de Trabalho e Menu Iniciar, menu de contexto e entrada do Windows?",
+        )
+    }
+
+    pub fn status_batch_leftovers_summary(&self, ok: usize, failed: usize, leftovers: usize) -> String {
+        match self.0 {
+            Language::En => format!(
+                "Batch uninstall done: {ok} succeeded, {failed} failed — found {leftovers} leftover artifact(s) for review."
+            ),
+            Language::PtBr => format!(
+                "Desinstalação em lote concluída: {ok} sucesso(s), {failed} falha(s) — {leftovers} resíduo(s) para revisão."
+            ),
+        }
     }
 }

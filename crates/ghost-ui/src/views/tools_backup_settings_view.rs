@@ -126,9 +126,13 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
 
     let has_backup_sel = app.selected_backup_idx.is_some();
 
+    theme::aligned_row(ui, 24.0, |ui| {
+        ui.label(RichText::new(tr.backups_heading()).strong().size(14.5));
+    });
+    ui.add_space(4.0);
+
     theme::win11_toolbar_frame().show(ui, |ui| {
         theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
-            ui.label(RichText::new(tr.backups_heading()).strong().size(14.0));
             if theme::primary_icon_button(ui, IconKind::Restore, tr.btn_new_restore_point()).clicked() {
                 app.busy = true;
                 app.status_text = tr.status_creating_restore_point().into();
@@ -176,6 +180,11 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
                             app.status_text = tr.deleted_backup(&rec.description);
                         }
                     }
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::icon_button(ui, IconKind::ExternalLink, tr.btn_open_rstrui(), Some(palette::ACCENT_VIOLET_SOFT)).clicked() {
+                    let _ = std::process::Command::new("rstrui.exe").spawn();
                 }
             });
         });
@@ -467,6 +476,131 @@ pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
 
             ui.add_space(8.0);
             ui.label(RichText::new(tr.footer_copyright()).size(11.5).color(palette::TEXT_MUTED));
+        });
+
+        ui.add_space(12.0);
+
+        // Card 3: Scan Exclusions Manager
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(card_w);
+            ui.set_max_width(card_w);
+
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                icons::paint_icon(ui, IconKind::Shield, 16.0, palette::ACCENT_VIOLET_SOFT);
+                ui.label(RichText::new(tr.exclusions_heading()).size(16.5).strong().color(palette::ACCENT_WINE_SOFT));
+            });
+
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr.exclusions_desc()).size(12.0).color(palette::TEXT_SECONDARY));
+            ui.add_space(12.0);
+
+            // Excluded Folders
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                ui.label(RichText::new(tr.exclusions_folders_label()).strong().color(palette::TEXT_PRIMARY));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::icon_button(ui, IconKind::Folder, tr.exclusions_add_folder(), Some(palette::ACCENT_WINE_SOFT)).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            app.add_folder_exclusion(dir.to_string_lossy().to_string());
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            if app.settings.custom_excluded_folders.is_empty() {
+                ui.label(RichText::new(tr.exclusions_empty()).size(12.0).color(palette::TEXT_MUTED));
+            } else {
+                let mut remove_dir_idx: Option<usize> = None;
+                let path_w = (card_w - 36.0).max(180.0);
+                for (idx, path) in app.settings.custom_excluded_folders.iter().enumerate() {
+                    theme::aligned_row(ui, 26.0, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(path_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let r = ui.add(
+                                    egui::Label::new(RichText::new(path).size(12.0).color(palette::TEXT_SECONDARY)).truncate(),
+                                );
+                                if !path.is_empty() {
+                                    r.on_hover_text(path);
+                                }
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::small_icon_button(ui, IconKind::Close, palette::TEXT_MUTED).clicked() {
+                                remove_dir_idx = Some(idx);
+                            }
+                        });
+                    });
+                }
+                if let Some(i) = remove_dir_idx {
+                    app.settings.custom_excluded_folders.remove(i);
+                    let _ = app.store.save_settings(&app.settings);
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(10.0);
+
+            // Excluded Registry Paths
+            ui.label(RichText::new(tr.exclusions_registry_label()).strong().color(palette::TEXT_PRIMARY));
+            ui.add_space(4.0);
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                let reg_w = (card_w - 132.0).clamp(260.0, 580.0);
+                let edit_resp = ui.add(
+                    egui::TextEdit::singleline(&mut app.exclusions_reg_input)
+                        .hint_text(RichText::new(tr.exclusions_reg_hint()).color(palette::TEXT_MUTED))
+                        .desired_width(reg_w)
+                        .min_size(egui::vec2(reg_w, CONTROL_HEIGHT))
+                        .vertical_align(Align::Center),
+                );
+                let enter_pressed = edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let can_add = !app.exclusions_reg_input.trim().is_empty();
+                let mut clicked_add = false;
+                ui.add_enabled_ui(can_add, |ui| {
+                    if theme::primary_icon_button(ui, IconKind::Plus, tr.exclusions_btn_add()).clicked() {
+                        clicked_add = true;
+                    }
+                });
+                if can_add && (clicked_add || enter_pressed) {
+                    let raw = std::mem::take(&mut app.exclusions_reg_input);
+                    app.add_registry_exclusion(raw.trim().to_string());
+                }
+            });
+            ui.add_space(6.0);
+
+            if app.settings.custom_excluded_registry_paths.is_empty() {
+                ui.label(RichText::new(tr.exclusions_empty()).size(12.0).color(palette::TEXT_MUTED));
+            } else {
+                let mut remove_reg_idx: Option<usize> = None;
+                let reg_path_w = (card_w - 36.0).max(180.0);
+                for (idx, reg) in app.settings.custom_excluded_registry_paths.iter().enumerate() {
+                    theme::aligned_row(ui, 26.0, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(reg_path_w, 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let r = ui.add(
+                                    egui::Label::new(RichText::new(reg).size(12.0).color(palette::ACCENT_VIOLET_SOFT)).truncate(),
+                                );
+                                if !reg.is_empty() {
+                                    r.on_hover_text(reg);
+                                }
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::small_icon_button(ui, IconKind::Close, palette::TEXT_MUTED).clicked() {
+                                remove_reg_idx = Some(idx);
+                            }
+                        });
+                    });
+                }
+                if let Some(i) = remove_reg_idx {
+                    app.settings.custom_excluded_registry_paths.remove(i);
+                    let _ = app.store.save_settings(&app.settings);
+                }
+            }
         });
     });
 }

@@ -23,21 +23,27 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
-      - name: Build release binary
-        run: cargo build --workspace --release
+      - name: Build portable release binary
+        run: cargo build -p ghost-ui --release
 
-      - name: Package portable bundle & SHA256SUMS.txt
+      - name: Build Windows 11 Obsidian Setup Installer (embeds compressed release binary)
+        run: cargo build -p ghost-setup --release
+
+      - name: Package portable bundle, setup installer & SHA256SUMS.txt
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/ghost-uninstaller.exe dist/ghost-uninstaller.exe
+          Copy-Item target/release/GhostUninstaller-Setup.exe dist/GhostUninstaller-Setup.exe
           Compress-Archive -Path target/release/ghost-uninstaller.exe, LICENSE, NOTICE.md, README.md -DestinationPath "dist/ghost-uninstaller-$tag-win64.zip" -Force
 
           $exeHash = (Get-FileHash dist/ghost-uninstaller.exe -Algorithm SHA256).Hash.ToLower()
+          $setupHash = (Get-FileHash dist/GhostUninstaller-Setup.exe -Algorithm SHA256).Hash.ToLower()
           $zipHash = (Get-FileHash "dist/ghost-uninstaller-$tag-win64.zip" -Algorithm SHA256).Hash.ToLower()
           @(
             "$exeHash  ghost-uninstaller.exe"
+            "$setupHash  GhostUninstaller-Setup.exe"
             "$zipHash  ghost-uninstaller-$tag-win64.zip"
           ) | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
 
@@ -46,6 +52,7 @@ jobs:
         with:
           generate_release_notes: true
           files: |
+            dist/GhostUninstaller-Setup.exe
             dist/ghost-uninstaller.exe
             dist/ghost-uninstaller-${{ github.ref_name }}-win64.zip
             dist/SHA256SUMS.txt

@@ -1154,6 +1154,27 @@ pub fn restart_elevated(args: &str) -> bool {
     }
 }
 
+/// Launch a Windows executable or shell target via `ShellExecuteW` (`open` verb, UAC-aware).
+pub fn shell_open(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let verb = to_wide_null("open");
+    let file = to_wide_null(trimmed);
+    unsafe {
+        let hinst = ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+        (hinst as isize) > 32
+    }
+}
+
 /// Inspect the window directly beneath the mouse cursor (Hunter Mode).
 pub fn inspect_window_at_cursor() -> (isize, u32, String, String) {
     unsafe {

@@ -4,6 +4,18 @@ use crate::theme::{self, palette, CONTROL_HEIGHT};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
 use ghost_core::models::{format_bytes, ConfidenceLevel, LeftoverKind, ScanMode};
+use ghost_core::system_tools;
+
+enum LeftoverCtxAction {
+    OpenExplorer(String, bool),
+    OpenRegEdit(String),
+    CopyPath(String),
+    Exclude {
+        idx: usize,
+        is_reg: bool,
+        path: String,
+    },
+}
 
 pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
     if !app.leftover_modal.open {
@@ -29,6 +41,7 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
     let mut close_btn = false;
     let mut trigger_rescan = false;
     let mut trigger_delete = false;
+    let mut ctx_action: Option<LeftoverCtxAction> = None;
 
     egui::Window::new(tr.leftover_modal_title(&app.leftover_modal.program_name))
         .id(egui::Id::new("ghost_leftover_scanner_modal"))
@@ -195,6 +208,7 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                         .column(Column::remainder().at_least(path_col_w).clip(true))
                         .column(Column::exact(72.0))
                         .column(Column::exact(92.0))
+                        .sense(egui::Sense::click())
                         .header(24.0, |mut h| {
                             for t in [
                                 tr.col_del(),
@@ -246,6 +260,44 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                                     let lock_txt = tr.lock_status(item.is_locked, &item.locking_processes);
                                     ui.label(RichText::new(lock_txt).color(col).size(11.0));
                                 });
+                                let item_kind = item.kind;
+                                let item_path = item.path.clone();
+                                row.response().context_menu(|ui| {
+                                    match item_kind {
+                                        LeftoverKind::File | LeftoverKind::Folder => {
+                                            if ui.button(tr.ctx_open_containing_folder()).clicked() {
+                                                ctx_action = Some(LeftoverCtxAction::OpenExplorer(
+                                                    item_path.clone(),
+                                                    item_kind == LeftoverKind::File,
+                                                ));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        LeftoverKind::RegistryKey | LeftoverKind::RegistryValue => {
+                                            if ui.button(tr.ctx_open_in_regedit()).clicked() {
+                                                ctx_action = Some(LeftoverCtxAction::OpenRegEdit(item_path.clone()));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    }
+                                    if ui.button(tr.ctx_copy_path()).clicked() {
+                                        ctx_action = Some(LeftoverCtxAction::CopyPath(item_path.clone()));
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button(tr.ctx_add_to_exclusions()).clicked() {
+                                        let is_reg = matches!(
+                                            item_kind,
+                                            LeftoverKind::RegistryKey | LeftoverKind::RegistryValue
+                                        );
+                                        ctx_action = Some(LeftoverCtxAction::Exclude {
+                                            idx,
+                                            is_reg,
+                                            path: item_path.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                });
                             });
                         });
                 }
@@ -284,5 +336,28 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
     }
     if trigger_delete {
         app.confirm_dialog = Some(ConfirmAction::DeleteLeftovers);
+    }
+    if let Some(action) = ctx_action {
+        match action {
+            LeftoverCtxAction::OpenExplorer(path, is_file) => {
+                system_tools::open_in_explorer(&path, is_file);
+            }
+            LeftoverCtxAction::OpenRegEdit(path) => {
+                let _ = system_tools::open_in_regedit(&path);
+            }
+            LeftoverCtxAction::CopyPath(path) => {
+                ctx.copy_text(path);
+            }
+            LeftoverCtxAction::Exclude { idx, is_reg, path } => {
+                if is_reg {
+                    app.add_registry_exclusion(path);
+                } else {
+                    app.add_folder_exclusion(path);
+                }
+                if idx < app.leftover_modal.items.len() {
+                    app.leftover_modal.items.remove(idx);
+                }
+            }
+        }
     }
 }

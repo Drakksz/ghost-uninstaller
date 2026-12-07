@@ -19,6 +19,7 @@
 - **5-Tier Native Icon Engine**: Extracts real program icons from absolute/relative `DisplayIcon`, MSI `ProductIcon` (including extensionless ICO headers), nested game/Electron/Squirrel binaries (`bin\x64`, `Binaries\Win64`, `app-*` + `app.ico`), and Start Menu `.lnk` shortcuts.
 - **Bilingual (`EN` / `PT-BR`)**: Live language switcher in the header bar and Settings, persisted automatically.
 - **Ultra-Lightweight Native Rust**: Single standalone `ghost-uninstaller.exe` (~3.7 MB LTO-stripped) built on GPU-accelerated `eframe`/`egui` and direct Win32 FFI.
+- **Native Windows 11 Setup Installer (`GhostUninstaller-Setup.exe`)**: Obsidian Dark + Wine-Red GUI installer written in pure Rust (`crates/ghost-setup`), embedding the compressed executable + Desktop/Start Menu shortcuts + clean Windows Installed Apps registration (`--uninstall-self`).
 - **Built-in Native Auto-Updater**: Uses native Windows `WinHTTP` HTTPS (zero extra HTTP crates) to check official GitHub Releases, validates downloaded binaries via `SHA256SUMS.txt` cryptographic checksums, and performs an atomic Windows self-swap with automatic rollback (can be toggled off in Settings).
 - **Portable-First**: Stores `settings.json`, `history.json`, `.reg` backups, and JSON trace logs cleanly in `GhostData/` beside the executable.
 

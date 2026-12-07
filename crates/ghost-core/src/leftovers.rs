@@ -1112,7 +1112,7 @@ fn normalize_registry_hive(full_path: &str) -> String {
     }
 }
 
-fn is_direct_uninstall_entry(full_path: &str) -> bool {
+pub fn is_direct_uninstall_entry(full_path: &str) -> bool {
     let norm = normalize_registry_hive(full_path);
     const UNINSTALL_PREFIXES: &[&str] = &[
         r"hklm\software\microsoft\windows\currentversion\uninstall\",

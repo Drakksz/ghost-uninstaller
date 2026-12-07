@@ -1,8 +1,11 @@
 use crate::leftovers;
-use crate::models::InstalledProgram;
+use crate::models::{short_id, InstalledProgram, UninstallHistoryEntry};
 use crate::store::AppDataStore;
+use crate::system_tools;
 use crate::win32;
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY};
@@ -99,6 +102,14 @@ pub fn get_installed_programs(
                 .trim_matches('"')
                 .to_string();
             let display_icon: String = sub.get_value("DisplayIcon").unwrap_or_default();
+            let modify_path: String = sub.get_value::<String, _>("ModifyPath").unwrap_or_default().trim().to_string();
+            let url_info_about: String = sub
+                .get_value::<String, _>("URLInfoAbout")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let help_link: String = sub.get_value::<String, _>("HelpLink").unwrap_or_default().trim().to_string();
+            let comments: String = sub.get_value::<String, _>("Comments").unwrap_or_default().trim().to_string();
             let estimated_size_kb: u64 = sub
                 .get_value::<u32, _>("EstimatedSize")
                 .map(u64::from)
@@ -117,6 +128,8 @@ pub fn get_installed_programs(
             if location.is_empty() && !display_icon.is_empty() {
                 location = extract_folder_from_icon(&display_icon);
             }
+
+            let is_broken_entry = is_entry_broken(&location, &uninstall_string, &quiet_uninstall_string);
 
             // HKCU is not WOW64-redirected, so infer architecture from paths when possible
             let is_64bit = if hive_label == "HKCU" {
@@ -148,6 +161,11 @@ pub fn get_installed_programs(
                 uninstall_string,
                 quiet_uninstall_string,
                 display_icon: display_icon.trim().to_string(),
+                modify_path,
+                url_info_about,
+                help_link,
+                comments,
+                is_broken_entry,
                 estimated_size_kb,
                 registry_key_path: full_path,
                 registry_hive: hive_label.to_string(),
@@ -195,9 +213,9 @@ pub fn deduplicate_programs(list: Vec<InstalledProgram>) -> Vec<InstalledProgram
             let existing = &mut deduped[idx];
             if is_richer_program(&prog, existing) {
                 let loser = std::mem::replace(existing, prog);
-                backfill_missing_metadata(existing, &loser);
+                merge_program_metadata(existing, &loser);
             } else {
-                backfill_missing_metadata(existing, &prog);
+                merge_program_metadata(existing, &prog);
             }
             by_name_ver.entry((norm_name.clone(), norm_ver)).or_insert(idx);
             if !norm_cmd.is_empty() {
@@ -245,6 +263,9 @@ fn program_richness_score(p: &InstalledProgram) -> (u32, u64) {
     if !p.display_icon.trim().is_empty() {
         score += 40;
     }
+    if !p.is_broken_entry {
+        score += 30;
+    }
     if p.is_64bit {
         score += 20;
     }
@@ -260,6 +281,18 @@ fn program_richness_score(p: &InstalledProgram) -> (u32, u64) {
     if !p.quiet_uninstall_string.trim().is_empty() {
         score += 5;
     }
+    if !p.modify_path.trim().is_empty() {
+        score += 3;
+    }
+    if !p.url_info_about.trim().is_empty() {
+        score += 2;
+    }
+    if !p.help_link.trim().is_empty() {
+        score += 1;
+    }
+    if !p.comments.trim().is_empty() {
+        score += 1;
+    }
     if p.install_date.is_some() {
         score += 5;
     }
@@ -273,7 +306,7 @@ fn is_richer_program(candidate: &InstalledProgram, existing: &InstalledProgram) 
     program_richness_score(candidate) > program_richness_score(existing)
 }
 
-fn backfill_missing_metadata(winner: &mut InstalledProgram, loser: &InstalledProgram) {
+fn merge_program_metadata(winner: &mut InstalledProgram, loser: &InstalledProgram) {
     if winner.install_location.trim().is_empty() && !loser.install_location.trim().is_empty() {
         winner.install_location = loser.install_location.clone();
     }
@@ -282,6 +315,18 @@ fn backfill_missing_metadata(winner: &mut InstalledProgram, loser: &InstalledPro
     }
     if winner.display_icon.trim().is_empty() && !loser.display_icon.trim().is_empty() {
         winner.display_icon = loser.display_icon.clone();
+    }
+    if winner.modify_path.trim().is_empty() && !loser.modify_path.trim().is_empty() {
+        winner.modify_path = loser.modify_path.clone();
+    }
+    if winner.url_info_about.trim().is_empty() && !loser.url_info_about.trim().is_empty() {
+        winner.url_info_about = loser.url_info_about.clone();
+    }
+    if winner.help_link.trim().is_empty() && !loser.help_link.trim().is_empty() {
+        winner.help_link = loser.help_link.clone();
+    }
+    if winner.comments.trim().is_empty() && !loser.comments.trim().is_empty() {
+        winner.comments = loser.comments.clone();
     }
     if winner.publisher.trim().is_empty() && !loser.publisher.trim().is_empty() {
         winner.publisher = loser.publisher.clone();
@@ -298,7 +343,157 @@ fn backfill_missing_metadata(winner: &mut InstalledProgram, loser: &InstalledPro
     if winner.quiet_uninstall_string.trim().is_empty() && !loser.quiet_uninstall_string.trim().is_empty() {
         winner.quiet_uninstall_string = loser.quiet_uninstall_string.clone();
     }
+    winner.is_broken_entry &= loser.is_broken_entry;
     winner.is_traced |= loser.is_traced;
+}
+
+/// Detect orphaned/broken Uninstall entries where neither the install folder nor the registered
+/// uninstaller binary still exists on disk (never flags Windows/package-manager hosts).
+pub fn is_entry_broken(
+    install_location: &str,
+    uninstall_string: &str,
+    quiet_uninstall_string: &str,
+) -> bool {
+    let is_host_cmd = |raw_cmd: &str| -> bool {
+        let (raw_exe, _) = split_command_line(raw_cmd);
+        let expanded = win32::expand_env_vars(&raw_exe);
+        let leaf = Path::new(&expanded)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&expanded)
+            .to_ascii_lowercase();
+        matches!(
+            leaf.as_str(),
+            "msiexec.exe"
+                | "msiexec"
+                | "winget.exe"
+                | "winget"
+                | "rundll32.exe"
+                | "rundll32"
+                | "cmd.exe"
+                | "cmd"
+                | "powershell.exe"
+                | "powershell"
+                | "pwsh.exe"
+                | "pwsh"
+                | "steam.exe"
+                | "steam"
+        )
+    };
+
+    if (!uninstall_string.trim().is_empty() && is_host_cmd(uninstall_string))
+        || (!quiet_uninstall_string.trim().is_empty() && is_host_cmd(quiet_uninstall_string))
+    {
+        return false;
+    }
+
+    let loc = win32::expand_env_vars(install_location.trim().trim_matches('"'));
+    let (raw_unins_exe, _) = split_command_line(uninstall_string);
+    let unins_exe = win32::expand_env_vars(&raw_unins_exe);
+    let (raw_quiet_exe, _) = split_command_line(quiet_uninstall_string);
+    let quiet_exe = win32::expand_env_vars(&raw_quiet_exe);
+
+    if loc.is_empty() && unins_exe.is_empty() && quiet_exe.is_empty() {
+        return false;
+    }
+
+    let dir_exists = !loc.is_empty() && Path::new(&loc).is_dir();
+    let exe_exists = (!unins_exe.is_empty() && Path::new(&unins_exe).is_file())
+        || (!quiet_exe.is_empty() && Path::new(&quiet_exe).is_file());
+
+    !dir_exists && !exe_exists
+}
+
+/// Launch the program's registered `ModifyPath` installer/repair wizard (detached so the UI stays responsive).
+pub fn run_modify_or_repair(program: &InstalledProgram) -> (bool, String) {
+    let raw = program.modify_path.trim();
+    if raw.is_empty() {
+        return (
+            false,
+            format!("No Modify/Repair command registered for '{}'.", program.display_name),
+        );
+    }
+
+    let (raw_exe, args) = split_command_line(raw);
+    let exe = win32::expand_env_vars(&raw_exe);
+    if exe.is_empty() {
+        return (false, "Unable to parse Modify/Repair command.".into());
+    }
+
+    let mut cmd = Command::new(&exe);
+    if !args.is_empty() {
+        cmd.raw_arg(&args);
+    }
+
+    match cmd.spawn() {
+        Ok(_) => (
+            true,
+            format!("Launched Modify/Repair for '{}'.", program.display_name),
+        ),
+        Err(e) => (
+            false,
+            format!("Failed to launch Modify/Repair '{}': {e}", exe),
+        ),
+    }
+}
+
+/// Safely remove ONLY a program's direct Uninstall registry key (useful for broken/orphaned entries),
+/// automatically exporting a `.reg` safety backup and recording an audit history entry first.
+pub fn remove_uninstall_entry_only(store: &AppDataStore, program: &InstalledProgram) -> (bool, String) {
+    let reg_path = program.registry_key_path.trim();
+    if reg_path.is_empty() || !leftovers::is_direct_uninstall_entry(reg_path) {
+        return (
+            false,
+            format!("Refused to delete non-Uninstall or protected registry key: '{reg_path}'."),
+        );
+    }
+
+    let (backed_up, _, backup_msg) = system_tools::export_registry_backup(
+        store,
+        reg_path,
+        &format!("RemovedEntry_{}", program.display_name),
+    );
+
+    if !leftovers::delete_registry_key(reg_path) {
+        return (
+            false,
+            format!(
+                "Could not remove Uninstall entry '{}' (Administrator rights may be required). {}",
+                program.display_name,
+                if backed_up { backup_msg } else { String::new() }
+            )
+            .trim()
+            .to_string(),
+        );
+    }
+
+    store.append_history(UninstallHistoryEntry {
+        id: short_id(),
+        timestamp_utc: Utc::now(),
+        program_name: program.display_name.clone(),
+        publisher: program.publisher.clone(),
+        action_type: "RemoveRegistryEntry".into(),
+        leftovers_removed: 1,
+        bytes_freed: 0,
+        notes: if backed_up {
+            format!("Removed Uninstall registry entry ({reg_path}); .reg backup saved.")
+        } else {
+            format!("Removed Uninstall registry entry ({reg_path}).")
+        },
+    });
+
+    (
+        true,
+        format!(
+            "Removed Uninstall entry for '{}'{}",
+            program.display_name,
+            if backed_up {
+                " (safety .reg backup saved)."
+            } else {
+                "."
+            }
+        ),
+    )
 }
 
 pub fn run_builtin_uninstaller(program: &InstalledProgram, silent: bool) -> (bool, i32, String) {
@@ -333,7 +528,6 @@ pub fn run_builtin_uninstaller(program: &InstalledProgram, silent: bool) -> (boo
 
     let mut cmd = Command::new(&exe);
     if !args.is_empty() {
-        use std::os::windows::process::CommandExt;
         cmd.raw_arg(&args);
     }
 

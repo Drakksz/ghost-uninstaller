@@ -12,31 +12,86 @@ pub fn scan_junk_files(
     extra_folders: &[PathBuf],
     excluded_folders: &[String],
 ) -> Vec<JunkFileItem> {
-    let patterns: Vec<String> = if custom_patterns.is_empty() {
-        vec!["*.tmp".into(), "*.temp".into(), "*.bak".into(), "*.old".into(), "*.dmp".into(), "*.chk".into(), "Thumbs.db".into()]
+    let cleaned_custom: Vec<String> = custom_patterns
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_custom = !cleaned_custom.is_empty();
+    let patterns: Vec<String> = if has_custom {
+        cleaned_custom
     } else {
-        custom_patterns.to_vec()
+        vec![
+            "*.tmp".into(),
+            "*.temp".into(),
+            "*.bak".into(),
+            "*.old".into(),
+            "*.dmp".into(),
+            "*.chk".into(),
+            "Thumbs.db".into(),
+        ]
     };
+
+    // Never allow overly broad patterns (like `*`, `*.*`, or `*.pdf`) to match normal files in Downloads
+    let safe_downloads_patterns: Vec<String> = patterns
+        .iter()
+        .filter(|p| {
+            !wildcard_match("__safe_probe__.pdf", p)
+                && !wildcard_match("__safe_probe__.docx", p)
+                && !wildcard_match("__safe_probe__.zip", p)
+                && !wildcard_match("__safe_probe__.exe", p)
+                && !wildcard_match("__safe_probe__.jpg", p)
+        })
+        .cloned()
+        .collect();
 
     let win_dir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
 
-    let mut targets: Vec<(PathBuf, &'static str, Option<Vec<String>>)> = vec![
-        (std::env::temp_dir(), "User Temp", None),
-        (PathBuf::from(&win_dir).join("Temp"), "Windows Temp", None),
-        (PathBuf::from(&local).join("CrashDumps"), "Crash Dumps", None),
-        (PathBuf::from(&local).join("D3DSCache"), "DirectX Shader Cache", None),
-        (PathBuf::from(&win_dir).join(r"SoftwareDistribution\Download"), "Windows Update Cache", None),
-        (
-            PathBuf::from(&local).join(r"Microsoft\Windows\Explorer"),
-            "Thumbnail Cache",
-            Some(vec!["thumbcache_*.db".into(), "iconcache_*.db".into()]),
-        ),
+    let temp_pattern_filter = if has_custom { Some(patterns.clone()) } else { None };
+
+    struct JunkScanTarget {
+        folder: PathBuf,
+        category: &'static str,
+        patterns: Option<Vec<String>>,
+        max_depth: Option<usize>,
+    }
+
+    let mut targets: Vec<JunkScanTarget> = vec![
+        JunkScanTarget { folder: std::env::temp_dir(), category: "User Temp", patterns: temp_pattern_filter.clone(), max_depth: None },
+        JunkScanTarget { folder: PathBuf::from(&win_dir).join("Temp"), category: "Windows Temp", patterns: temp_pattern_filter, max_depth: None },
+        JunkScanTarget { folder: PathBuf::from(&local).join("CrashDumps"), category: "Crash Dumps", patterns: None, max_depth: None },
+        JunkScanTarget { folder: PathBuf::from(&local).join("D3DSCache"), category: "DirectX Shader Cache", patterns: None, max_depth: None },
+        JunkScanTarget { folder: PathBuf::from(&win_dir).join(r"SoftwareDistribution\Download"), category: "Windows Update Cache", patterns: None, max_depth: None },
+        JunkScanTarget {
+            folder: PathBuf::from(&local).join(r"Microsoft\Windows\Explorer"),
+            category: "Thumbnail Cache",
+            patterns: Some(vec!["thumbcache_*.db".into(), "iconcache_*.db".into()]),
+            max_depth: None,
+        },
     ];
+
+    if !user_profile.is_empty() && !safe_downloads_patterns.is_empty() {
+        let downloads_dir = PathBuf::from(&user_profile).join("Downloads");
+        if downloads_dir.is_dir() {
+            targets.push(JunkScanTarget {
+                folder: downloads_dir,
+                category: "Downloads (Pattern Match)",
+                patterns: Some(safe_downloads_patterns),
+                max_depth: Some(2),
+            });
+        }
+    }
 
     for f in extra_folders {
         if f.is_dir() {
-            targets.push((f.clone(), "Custom Folder", Some(patterns.clone())));
+            targets.push(JunkScanTarget {
+                folder: f.clone(),
+                category: "Custom Folder",
+                patterns: Some(patterns.clone()),
+                max_depth: None,
+            });
         }
     }
 
@@ -44,12 +99,16 @@ pub fn scan_junk_files(
     let mut seen = HashSet::new();
     let now = SystemTime::now();
 
-    for (folder, category, maybe_patterns) in targets {
+    for JunkScanTarget { folder, category, patterns: maybe_patterns, max_depth } in targets {
         if !folder.is_dir() {
             continue;
         }
         let mut count = 0usize;
-        for entry in WalkDir::new(&folder).into_iter().flatten() {
+        let walker = match max_depth {
+            Some(d) => WalkDir::new(&folder).max_depth(d),
+            None => WalkDir::new(&folder),
+        };
+        for entry in walker.into_iter().flatten() {
             if count >= 4000 {
                 break;
             }

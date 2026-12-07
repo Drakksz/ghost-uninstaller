@@ -2,11 +2,12 @@ use crate::models::{format_bytes, short_id, BackupRecord, HunterTargetInfo, Inst
 use crate::store::{sanitize_filename, AppDataStore};
 use crate::win32::{self, CREATE_NO_WINDOW};
 use chrono::{Local, Utc};
+use std::collections::HashSet;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+use winreg::enums::{HKEY_CURRENT_USER, KEY_WOW64_64KEY, KEY_WRITE};
 use winreg::RegKey;
 
 pub fn export_registry_backup(
@@ -228,4 +229,128 @@ pub fn open_in_explorer(path: &str, select_file: bool) {
     } else {
         let _ = Command::new("explorer.exe").arg(path).spawn();
     }
+}
+
+/// Jump directly to a Windows Registry key in `regedit.exe` by updating `LastKey` first.
+pub fn open_in_regedit(reg_path: &str) -> (bool, String) {
+    let trimmed = reg_path.trim().trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return (false, "Registry path is empty.".into());
+    }
+
+    let expanded = if let Some((root, rest)) = trimmed.split_once('\\') {
+        let full_hive = match root.to_ascii_uppercase().as_str() {
+            "HKLM" | "HKEY_LOCAL_MACHINE" => "HKEY_LOCAL_MACHINE",
+            "HKCU" | "HKEY_CURRENT_USER" => "HKEY_CURRENT_USER",
+            "HKCR" | "HKEY_CLASSES_ROOT" => "HKEY_CLASSES_ROOT",
+            "HKU" | "HKEY_USERS" => "HKEY_USERS",
+            _ => root,
+        };
+        format!(r"{full_hive}\{rest}")
+    } else {
+        match trimmed.to_ascii_uppercase().as_str() {
+            "HKLM" => "HKEY_LOCAL_MACHINE".into(),
+            "HKCU" => "HKEY_CURRENT_USER".into(),
+            "HKCR" => "HKEY_CLASSES_ROOT".into(),
+            "HKU" => "HKEY_USERS".into(),
+            _ => trimmed.to_string(),
+        }
+    };
+
+    const REGEDIT_APPLET_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit";
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey_with_flags(REGEDIT_APPLET_KEY, KEY_WRITE | KEY_WOW64_64KEY) {
+        let last_key = format!(r"Computer\{expanded}");
+        let _ = key.set_value("LastKey", &last_key);
+    }
+
+    if win32::shell_open("regedit.exe") {
+        (true, format!("Opened Registry Editor at {expanded}."))
+    } else {
+        (false, "Could not launch Registry Editor (regedit.exe).".into())
+    }
+}
+
+/// Strictly validate an external HTTP/HTTPS URL before passing to the Windows shell.
+pub fn is_safe_web_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return false;
+    }
+    !trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '&' | '|' | '^' | '"' | '\'' | '`' | '<' | '>' | ';')
+    })
+}
+
+/// Safely open an `http://` or `https://` URL in the default browser (blocks shell injection & non-HTTP schemes).
+pub fn open_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !is_safe_web_url(trimmed) {
+        return false;
+    }
+    Command::new("cmd.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/C", "start", "", trimmed])
+        .spawn()
+        .is_ok()
+}
+
+/// Percent-encode a search query safely for use in `https://www.google.com/search?q=...`.
+pub fn encode_url_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    for byte in query.trim().as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            b' ' => out.push('+'),
+            b => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Open a Google web search for `query` in the default browser.
+pub fn open_web_search(query: &str) -> bool {
+    let encoded = encode_url_query(query);
+    if encoded.is_empty() {
+        return false;
+    }
+    open_url(&format!("https://www.google.com/search?q={encoded}"))
+}
+
+/// Export up to 32 distinct Windows Registry keys as `.reg` safety backups and return the count backed up.
+pub fn export_multiple_registry_backups(store: &AppDataStore, reg_paths: &[String], label: &str) -> usize {
+    let mut seen = HashSet::new();
+    let mut backed_up = 0usize;
+
+    for raw in reg_paths {
+        if backed_up >= 32 {
+            break;
+        }
+        let key_path = raw.trim().trim_end_matches('\\');
+        if key_path.is_empty() || !seen.insert(key_path.to_lowercase()) {
+            continue;
+        }
+        let leaf = key_path.rsplit('\\').next().unwrap_or("key");
+        let desc = format!("{label}_{:02}_{leaf}", backed_up + 1);
+        let (ok, _, _) = export_registry_backup(store, key_path, &desc);
+        if ok {
+            backed_up += 1;
+        }
+    }
+
+    backed_up
 }

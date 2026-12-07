@@ -160,6 +160,81 @@ pub fn delete_entry(entry: &AutorunEntry) -> (bool, String) {
     }
 }
 
+/// Disable all currently enabled Windows autorun entries matching `exe_path` (full path or filename stem).
+pub fn disable_by_executable(exe_path: &str) -> (bool, String) {
+    let target_norm = win32::expand_env_vars(exe_path.trim().trim_matches('"'))
+        .replace('/', "\\")
+        .to_lowercase();
+    if target_norm.is_empty() {
+        return (false, "No executable path provided.".into());
+    }
+
+    let target_stem = Path::new(&target_norm)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let label = Path::new(&target_norm)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| target_norm.clone());
+
+    let mut entries = get_autorun_entries();
+    let mut matched = 0usize;
+    let mut disabled = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for entry in &mut entries {
+        if !entry.is_enabled {
+            continue;
+        }
+        let entry_exe = entry.executable_path.trim().replace('/', "\\").to_lowercase();
+        let entry_cmd = entry.command.to_lowercase();
+        let entry_stem = Path::new(&entry_exe)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let entry_name_stem = Path::new(&entry.name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| entry.name.to_lowercase());
+
+        let is_match = (!entry_exe.is_empty() && entry_exe == target_norm)
+            || entry_cmd.contains(&target_norm)
+            || (target_stem.len() >= 3 && (entry_stem == target_stem || entry_name_stem == target_stem));
+
+        if is_match {
+            matched += 1;
+            let (ok, msg) = set_entry_enabled(entry, false);
+            if ok {
+                disabled += 1;
+            } else if first_error.is_none() {
+                first_error = Some(msg);
+            }
+        }
+    }
+
+    if matched == 0 {
+        return (false, format!("No enabled autorun entries matched '{label}'."));
+    }
+    if disabled == matched {
+        (true, format!("Disabled {disabled} autorun entry(ies) for '{label}'."))
+    } else if disabled > 0 {
+        (
+            true,
+            format!(
+                "Disabled {disabled}/{matched} autorun entry(ies) for '{label}' ({}).",
+                first_error.unwrap_or_else(|| "some required Administrator rights".into())
+            ),
+        )
+    } else {
+        (
+            false,
+            first_error.unwrap_or_else(|| format!("Failed to disable autorun entries for '{label}'.")),
+        )
+    }
+}
+
 fn read_reg_run(
     hive: winreg::HKEY,
     flags: u32,
