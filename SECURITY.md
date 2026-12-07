@@ -10,7 +10,7 @@
 
 Ghost Uninstaller is designed with defense-in-depth for system cleanup tasks:
 
-1. **Zero Telemetry & Zero Network Calls**: The application runs 100% locally offline and never phones home.
+1. **Zero Telemetry & Verified HTTPS Updates**: The application collects zero analytics or usage data. The only optional network request is checking `https://api.github.com/repos/Drakksz/ghost-uninstaller/releases/latest` for new releases (can be disabled in Settings). Auto-updates strictly enforce HTTPS on official GitHub domains and verify the downloaded PE binary against the release's `SHA256SUMS.txt` before performing an atomic self-swap.
 2. **Strict Safelists (`crates/ghost-core/src/leftovers.rs`)**:
    - Hard blocks `C:\`, `C:\Windows`, `System32`, top-level `Program Files` / `AppData` / `ProgramData` / `UserProfile`, and Ghost's own directory.
    - Hard blocks critical Registry subtrees (`Microsoft`, `Policies`, `CLSID`, `Interface`, `TypeLib`, `DXImageTransform.*`).

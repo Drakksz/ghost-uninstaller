@@ -1,6 +1,16 @@
 # AGENTS.md — Ghost Uninstaller Engineering & Self-Audit Playbook
 
-This document defines the architecture, Windows 11 Obsidian/Wine-Red design rules, safety invariants, and mandatory self-audit checklist for agents and contributors working on **Ghost Uninstaller**.
+This document defines the multi-agent workflow, architecture, Windows 11 Obsidian/Wine-Red design rules, safety invariants, and mandatory self-audit checklist for agents and contributors working on **Ghost Uninstaller**.
+
+---
+
+## 0. Mandatory Multi-Agent Collaboration Protocol (Never Work Solo)
+
+**Hard Rule**: Never execute multi-file features, refactors, or release cycles solo as a single agent. Always operate as a coordinated team with clear role separation plus lead self-auditing:
+
+1. **UI / UX & i18n Architect (`win11-ui-architect`)**: Owns `crates/ghost-ui/src/views/*`, visual polish, Windows 11 Fluent spacing/motion, vector icons, and EN/PT-BR parity.
+2. **Core & Bug-Fix Engineer (`core-bugfixer`)**: Owns `crates/ghost-core/src/*` and `crates/ghost-core/tests/*`, Win32 safety, edge-case hardening, and isolated `TempDir` regression tests.
+3. **Lead Coordinator & Self-Auditor**: Coordinates parallel delegation, integrates cross-crate changes, runs static/UI/security self-audits (`clippy -D warnings`, `cargo test`, UTF-8 glyph scan, layout audit), builds release artifacts, and verifies final outputs before reporting.
 
 ---
 

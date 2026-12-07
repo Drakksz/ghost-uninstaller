@@ -1274,7 +1274,8 @@ pub fn get_locking_processes(file_path: &str) -> Vec<String> {
 
 /// Move a file or folder to the Windows Recycle Bin safely via `SHFileOperationW`.
 pub fn send_to_recycle_bin(path: &str) -> bool {
-    let wide = to_wide_double_null(path);
+    let normalized = path.replace('/', "\\");
+    let wide = to_wide_double_null(&normalized);
     let mut op = SHFILEOPSTRUCTW {
         hwnd: null_mut(),
         wFunc: FO_DELETE,

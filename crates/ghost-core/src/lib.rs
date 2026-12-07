@@ -9,5 +9,6 @@ pub mod store;
 pub mod system_tools;
 pub mod tracer;
 pub mod tracks;
+pub mod updater;
 pub mod win32;
 pub mod winapps;

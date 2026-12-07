@@ -353,6 +353,7 @@ pub struct AppSettings {
     pub show_system_components: bool,
     pub show_system_updates: bool,
     pub shell_context_menu_enabled: bool,
+    pub auto_check_updates: bool,
     pub custom_excluded_folders: Vec<String>,
     pub custom_excluded_registry_paths: Vec<String>,
     pub custom_junk_patterns: Vec<String>,
@@ -371,6 +372,7 @@ impl Default for AppSettings {
             show_system_components: false,
             show_system_updates: false,
             shell_context_menu_enabled: false,
+            auto_check_updates: true,
             custom_excluded_folders: Vec::new(),
             custom_excluded_registry_paths: Vec::new(),
             custom_junk_patterns: vec![

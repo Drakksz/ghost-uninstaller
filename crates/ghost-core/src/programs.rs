@@ -67,7 +67,8 @@ pub fn get_installed_programs(
             let is_update = !parent_key.trim().is_empty()
                 || release_type.to_lowercase().contains("update")
                 || release_type.to_lowercase().contains("hotfix")
-                || display_name.starts_with("KB");
+                || (display_name.starts_with("KB")
+                    && display_name[2..].chars().next().is_some_and(|c| c.is_ascii_digit()));
 
             if is_system_component && !include_system_components {
                 continue;

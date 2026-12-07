@@ -79,104 +79,96 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
 
     // 2. Pixel-Aligned Windows 11 Filter Bar (all controls locked to one 30px center axis!)
     theme::win11_toolbar_frame().show(ui, |ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), CONTROL_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+        theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
 
-                theme::fluent_search_box(ui, &mut app.program_search, tr.search_programs_hint(), 240.0);
+            theme::fluent_search_box(ui, &mut app.program_search, tr.search_programs_hint(), 240.0);
 
-                egui::ComboBox::from_id_salt("prog_cat")
-                    .selected_text(tr.program_category(&app.program_category))
-                    .width(142.0)
-                    .show_ui(ui, |ui| {
-                        for &cat in CATEGORIES {
-                            ui.selectable_value(&mut app.program_category, cat.to_string(), tr.program_category(cat));
-                        }
-                    });
+            egui::ComboBox::from_id_salt("prog_cat")
+                .selected_text(tr.program_category(&app.program_category))
+                .width(142.0)
+                .show_ui(ui, |ui| {
+                    for &cat in CATEGORIES {
+                        ui.selectable_value(&mut app.program_category, cat.to_string(), tr.program_category(cat));
+                    }
+                });
 
-                egui::ComboBox::from_id_salt("prog_size_flt")
-                    .selected_text(app.program_size_filter.label(tr))
-                    .width(126.0)
-                    .show_ui(ui, |ui| {
-                        for f in [
-                            SizeFilter::Any,
-                            SizeFilter::Over10Mb,
-                            SizeFilter::Over100Mb,
-                            SizeFilter::Over500Mb,
-                            SizeFilter::Over1Gb,
-                            SizeFilter::Unknown,
-                        ] {
-                            ui.selectable_value(&mut app.program_size_filter, f, f.label(tr));
-                        }
-                    });
+            egui::ComboBox::from_id_salt("prog_size_flt")
+                .selected_text(app.program_size_filter.label(tr))
+                .width(126.0)
+                .show_ui(ui, |ui| {
+                    for f in [
+                        SizeFilter::Any,
+                        SizeFilter::Over10Mb,
+                        SizeFilter::Over100Mb,
+                        SizeFilter::Over500Mb,
+                        SizeFilter::Over1Gb,
+                        SizeFilter::Unknown,
+                    ] {
+                        ui.selectable_value(&mut app.program_size_filter, f, f.label(tr));
+                    }
+                });
 
-                egui::ComboBox::from_id_salt("prog_arch_flt")
-                    .selected_text(tr.arch_display(&app.program_arch_filter))
-                    .width(92.0)
-                    .show_ui(ui, |ui| {
-                        for &a in &["All Arch", "x64", "x86"] {
-                            ui.selectable_value(&mut app.program_arch_filter, a.to_string(), tr.arch_display(a));
-                        }
-                    });
+            egui::ComboBox::from_id_salt("prog_arch_flt")
+                .selected_text(tr.arch_display(&app.program_arch_filter))
+                .width(92.0)
+                .show_ui(ui, |ui| {
+                    for &a in &["All Arch", "x64", "x86"] {
+                        ui.selectable_value(&mut app.program_arch_filter, a.to_string(), tr.arch_display(a));
+                    }
+                });
 
-                if theme::fluent_checkbox(ui, &mut app.show_system_comp, tr.chk_system()).changed()
-                    || theme::fluent_checkbox(ui, &mut app.show_updates, tr.chk_updates()).changed()
-                {
-                    app.spawn_load_programs();
-                }
+            if theme::fluent_checkbox(ui, &mut app.show_system_comp, tr.chk_system()).changed()
+                || theme::fluent_checkbox(ui, &mut app.show_updates, tr.chk_updates()).changed()
+            {
+                app.spawn_load_programs();
+            }
 
-                let any_filter = !app.program_search.is_empty()
-                    || app.program_category != "All Categories"
-                    || app.program_size_filter != SizeFilter::Any
-                    || app.program_arch_filter != "All Arch";
-                if any_filter && theme::secondary_button(ui, tr.reset_filters()).clicked() {
-                    app.program_search.clear();
-                    app.program_category = "All Categories".into();
-                    app.program_size_filter = SizeFilter::Any;
-                    app.program_arch_filter = "All Arch".into();
-                }
-            },
-        );
+            let any_filter = !app.program_search.is_empty()
+                || app.program_category != "All Categories"
+                || app.program_size_filter != SizeFilter::Any
+                || app.program_arch_filter != "All Arch";
+            if any_filter && theme::secondary_button(ui, tr.reset_filters()).clicked() {
+                app.program_search.clear();
+                app.program_category = "All Categories".into();
+                app.program_size_filter = SizeFilter::Any;
+                app.program_arch_filter = "All Arch".into();
+            }
+        });
     });
 
     // 3. Collapsible Forced Uninstall Bar
     if app.forced_panel_open {
         ui.add_space(6.0);
         theme::win11_toolbar_frame().show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), CONTROL_HEIGHT),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.label(RichText::new(tr.forced_uninstall_label()).strong().color(palette::ACCENT_WINE_SOFT));
-                    theme::fluent_search_box(ui, &mut app.forced_name, tr.forced_name_hint(), 210.0);
-                    theme::fluent_search_box(ui, &mut app.forced_path, tr.forced_path_hint(), 250.0);
-                    if theme::icon_button(ui, IconKind::Folder, tr.browse(), None).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            app.forced_path = dir.to_string_lossy().to_string();
-                            if app.forced_name.trim().is_empty() {
-                                app.forced_name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                            }
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                ui.label(RichText::new(tr.forced_uninstall_label()).strong().color(palette::ACCENT_WINE_SOFT));
+                theme::fluent_search_box(ui, &mut app.forced_name, tr.forced_name_hint(), 210.0);
+                theme::fluent_search_box(ui, &mut app.forced_path, tr.forced_path_hint(), 250.0);
+                if theme::icon_button(ui, IconKind::Folder, tr.browse(), None).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        app.forced_path = dir.to_string_lossy().to_string();
+                        if app.forced_name.trim().is_empty() {
+                            app.forced_name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                         }
                     }
-                    if theme::primary_icon_button(ui, IconKind::ForcedScan, tr.scan_leftovers()).clicked() {
-                        let name = if app.forced_name.trim().is_empty() {
-                            std::path::Path::new(&app.forced_path)
-                                .file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_default()
-                        } else {
-                            app.forced_name.trim().to_string()
-                        };
-                        if !name.is_empty() || !app.forced_path.trim().is_empty() {
-                            let path = app.forced_path.trim().to_string();
-                            let mode = app.settings.default_scan_mode;
-                            app.spawn_scan_leftovers(name, String::new(), path, String::new(), mode);
-                        }
+                }
+                if theme::primary_icon_button(ui, IconKind::ForcedScan, tr.scan_leftovers()).clicked() {
+                    let name = if app.forced_name.trim().is_empty() {
+                        std::path::Path::new(&app.forced_path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        app.forced_name.trim().to_string()
+                    };
+                    if !name.is_empty() || !app.forced_path.trim().is_empty() {
+                        let path = app.forced_path.trim().to_string();
+                        let mode = app.settings.default_scan_mode;
+                        app.spawn_scan_leftovers(name, String::new(), path, String::new(), mode);
                     }
-                },
-            );
+                }
+            });
         });
     }
 
@@ -286,7 +278,8 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                                                         theme::paint_fallback_app_icon(ui, ch, 36.0);
                                                     }
                                                     ui.add_space(5.0);
-                                                    ui.add(egui::Label::new(RichText::new(&prog.display_name).size(12.0).strong().color(Color32::WHITE)).truncate());
+                                                    ui.add(egui::Label::new(RichText::new(&prog.display_name).size(12.0).strong().color(Color32::WHITE)).truncate())
+                                                        .on_hover_text(&prog.display_name);
                                                     ui.label(
                                                         RichText::new(format!("{} • {}", prog.size_display(), prog.arch_display()))
                                                             .size(10.5)
@@ -319,6 +312,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
+                .auto_shrink([false, false])
                 .max_scroll_height(list_h)
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::exact(32.0))
@@ -381,13 +375,22 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                             }
                             ui.add_space(5.0);
                             let col = if is_sel { Color32::WHITE } else { palette::TEXT_PRIMARY };
-                            ui.add(egui::Label::new(RichText::new(&prog.display_name).color(col)).truncate());
+                            let name_resp = ui.add(egui::Label::new(RichText::new(&prog.display_name).color(col)).truncate());
+                            if !prog.display_name.is_empty() {
+                                name_resp.on_hover_text(&prog.display_name);
+                            }
                         });
                         row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&prog.publisher).color(palette::TEXT_SECONDARY)).truncate());
+                            let pub_resp = ui.add(egui::Label::new(RichText::new(&prog.publisher).color(palette::TEXT_SECONDARY)).truncate());
+                            if !prog.publisher.is_empty() {
+                                pub_resp.on_hover_text(&prog.publisher);
+                            }
                         });
                         row.col(|ui| {
-                            ui.add(egui::Label::new(RichText::new(&prog.version).color(palette::TEXT_SECONDARY)).truncate());
+                            let ver_resp = ui.add(egui::Label::new(RichText::new(&prog.version).color(palette::TEXT_SECONDARY)).truncate());
+                            if !prog.version.is_empty() {
+                                ver_resp.on_hover_text(&prog.version);
+                            }
                         });
                         row.col(|ui| {
                             ui.label(RichText::new(prog.size_display()).color(palette::ACCENT_WINE_SOFT));
@@ -474,7 +477,10 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                             } else {
                                 format!("{} {}", tr.reg_prefix(), prog.registry_key_path)
                             };
-                            ui.add(egui::Label::new(RichText::new(sub).size(11.5).color(palette::TEXT_SECONDARY)).truncate());
+                            let sub_resp = ui.add(egui::Label::new(RichText::new(&sub).size(11.5).color(palette::TEXT_SECONDARY)).truncate());
+                            if !sub.is_empty() {
+                                sub_resp.on_hover_text(&sub);
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::violet_icon_button(ui, IconKind::ForcedScan, tr.scan_leftovers()).clicked() {
@@ -493,6 +499,20 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                         });
                     });
                 });
+        }
+    }
+
+    // Keyboard shortcut: Delete key launches Uninstall Wizard for the selected program
+    let no_modal_open = app.uninstall_wizard.is_none()
+        && !app.leftover_modal.open
+        && app.confirm_dialog.is_none()
+        && !app.update_modal_open;
+    if no_modal_open
+        && !ui.ctx().wants_keyboard_input()
+        && ui.ctx().input(|i| i.key_pressed(egui::Key::Delete))
+    {
+        if let Some(idx) = app.selected_program_idx {
+            trigger_uninstall = Some((idx, false));
         }
     }
 

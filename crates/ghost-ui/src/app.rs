@@ -18,6 +18,7 @@ use ghost_core::store::AppDataStore;
 use ghost_core::system_tools;
 use ghost_core::tracer;
 use ghost_core::tracks;
+use ghost_core::updater::{self, ReleaseInfo, UpdateCheckOutcome};
 use ghost_core::win32;
 use ghost_core::winapps;
 use std::collections::HashMap;
@@ -132,6 +133,12 @@ pub enum BgEvent {
     Progress(String, f32),
     OperationDone(String, OperationResult),
     SimpleToast(String),
+    UpdateChecked {
+        silent: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateDownloadProgress(u64, u64),
+    UpdateApplied(Result<(), String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,6 +286,16 @@ pub struct GhostApp {
     pub confirm_dialog: Option<ConfirmAction>,
     pub confirm_opened_at: f64,
     pub confirm_was_open: bool,
+
+    // Native GitHub Auto-Updater state
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_download_pct: f32,
+    pub update_status_text: String,
+    pub available_update: Option<ReleaseInfo>,
+    pub update_modal_open: bool,
+    pub update_modal_opened_at: f64,
+
     pub startup_args_handled: bool,
     pub startup_args: Vec<String>,
 }
@@ -301,6 +318,7 @@ impl GhostApp {
     }
 
     pub fn new(startup_args: Vec<String>) -> Self {
+        updater::cleanup_stale_update_file();
         let store = AppDataStore::new(None);
         let settings = store.load_settings();
         let tr = Tr::new(settings.language);
@@ -379,12 +397,81 @@ impl GhostApp {
             confirm_dialog: None,
             confirm_opened_at: 0.0,
             confirm_was_open: false,
+            update_checking: false,
+            update_downloading: false,
+            update_download_pct: 0.0,
+            update_status_text: tr.updates_up_to_date(updater::CURRENT_VERSION),
+            available_update: None,
+            update_modal_open: false,
+            update_modal_opened_at: 0.0,
             startup_args_handled: false,
             startup_args,
         };
 
         app.spawn_load_programs();
+        if app.settings.auto_check_updates {
+            app.spawn_check_updates(true);
+        }
         app
+    }
+
+    pub fn spawn_check_updates(&mut self, silent: bool) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status_text = self.tr().updates_checking().into();
+        if !silent {
+            self.status_text = self.tr().updates_checking().into();
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = updater::check_latest_release();
+            let _ = tx.send(BgEvent::UpdateChecked { silent, result });
+        });
+    }
+
+    pub fn spawn_download_and_apply_update(&mut self) {
+        let Some(release) = self.available_update.clone() else {
+            return;
+        };
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_download_pct = 0.0;
+        self.status_text = self.tr().updates_downloading(0.0);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut last_pct_step: u32 = 0;
+            let res = updater::download_and_apply_update(&release, |done, total| {
+                let pct_step = done
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .map_or(0, |p| p.min(100) as u32);
+                if pct_step != last_pct_step || done == total {
+                    last_pct_step = pct_step;
+                    let _ = tx.send(BgEvent::UpdateDownloadProgress(done, total));
+                }
+            });
+            let _ = tx.send(BgEvent::UpdateApplied(res.map(|_| ())));
+        });
+    }
+
+    pub fn refresh_active_tab(&mut self) {
+        match self.tab {
+            ActiveTab::Programs => self.spawn_load_programs(),
+            ActiveTab::WinApps => self.spawn_load_winapps(),
+            ActiveTab::Extensions => self.spawn_load_extensions(),
+            ActiveTab::Traced => self.traces = self.store.load_all_traces(),
+            ActiveTab::Autorun => self.spawn_load_autoruns(),
+            ActiveTab::Evidence => self.drives = win32::list_available_drives(),
+            ActiveTab::Backups => {
+                self.backups = self.store.load_backups();
+                self.history = self.store.load_history();
+            }
+            _ => {}
+        }
     }
 
     pub fn spawn_load_programs(&mut self) {
@@ -776,6 +863,62 @@ impl GhostApp {
                     self.backups = self.store.load_backups();
                     self.history = self.store.load_history();
                 }
+                BgEvent::UpdateChecked { silent, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(UpdateCheckOutcome::UpdateAvailable(rel)) => {
+                            self.update_status_text = tr.updates_available_status(&rel.version);
+                            self.status_text = tr.updates_available_status(&rel.version);
+                            self.available_update = Some(rel);
+                            if !silent {
+                                self.update_modal_open = true;
+                                self.update_modal_opened_at = ctx.input(|i| i.time);
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                            self.available_update = None;
+                            self.update_status_text = tr.updates_up_to_date(&current);
+                            if !silent {
+                                self.status_text = tr.updates_up_to_date(&current);
+                            }
+                        }
+                        Ok(UpdateCheckOutcome::NoReleaseYet) => {
+                            self.available_update = None;
+                            self.update_status_text = tr.updates_no_release_yet().into();
+                            if !silent {
+                                self.status_text = tr.updates_no_release_yet().into();
+                            }
+                        }
+                        Err(err) => {
+                            self.update_status_text = tr.updates_failed(&err);
+                            if !silent {
+                                self.status_text = tr.updates_failed(&err);
+                            }
+                        }
+                    }
+                }
+                BgEvent::UpdateDownloadProgress(done, total) => {
+                    let pct = if total > 0 {
+                        ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    self.update_download_pct = pct;
+                    self.status_text = tr.updates_downloading(pct);
+                }
+                BgEvent::UpdateApplied(res) => {
+                    self.update_downloading = false;
+                    match res {
+                        Ok(()) => {
+                            self.status_text = tr.updates_applying().into();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Err(err) => {
+                            self.update_status_text = tr.updates_failed(&err);
+                            self.status_text = tr.updates_failed(&err);
+                        }
+                    }
+                }
             }
             ctx.request_repaint();
         }
@@ -1089,8 +1232,32 @@ impl eframe::App for GhostApp {
         self.process_events(ctx);
         self.handle_dropped_files(ctx);
 
-        if self.busy || self.leftover_modal.scanning || self.hunter.aiming || self.program_icons.len() < self.programs.len() {
+        if self.busy
+            || self.leftover_modal.scanning
+            || self.hunter.aiming
+            || self.update_checking
+            || self.update_downloading
+            || self.program_icons.len() < self.programs.len()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
+
+        // Global keyboard shortcuts (F5 refresh, Escape closes top modal)
+        if ctx.input(|i| i.key_pressed(egui::Key::F5)) && !self.busy {
+            self.refresh_active_tab();
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.confirm_dialog.is_some() {
+                self.confirm_dialog = None;
+            } else if self.update_modal_open && !self.update_downloading {
+                self.update_modal_open = false;
+            } else if self.leftover_modal.open && !self.leftover_modal.scanning {
+                self.leftover_modal.open = false;
+            } else if let Some(ref w) = self.uninstall_wizard {
+                if w.phase != WizardPhase::RunningUninstaller {
+                    self.uninstall_wizard = None;
+                }
+            }
         }
 
         let tr = self.tr();
@@ -1252,19 +1419,7 @@ impl eframe::App for GhostApp {
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if theme::icon_button(ui, IconKind::Refresh, tr.refresh(), Some(palette::ACCENT_WINE_SOFT)).clicked() {
-                            match self.tab {
-                                ActiveTab::Programs => self.spawn_load_programs(),
-                                ActiveTab::WinApps => self.spawn_load_winapps(),
-                                ActiveTab::Extensions => self.spawn_load_extensions(),
-                                ActiveTab::Traced => self.traces = self.store.load_all_traces(),
-                                ActiveTab::Autorun => self.spawn_load_autoruns(),
-                                ActiveTab::Evidence => self.drives = win32::list_available_drives(),
-                                ActiveTab::Backups => {
-                                    self.backups = self.store.load_backups();
-                                    self.history = self.store.load_history();
-                                }
-                                _ => {}
-                            }
+                            self.refresh_active_tab();
                         }
                         if theme::language_switcher(ui, &mut self.settings.language) {
                             let new_tr = self.tr();
@@ -1272,6 +1427,13 @@ impl eframe::App for GhostApp {
                             self.status_text = new_tr.status_language_changed().into();
                             if !self.evidence_running {
                                 self.evidence_status = new_tr.evidence_idle().into();
+                            }
+                        }
+                        if let Some(ref rel) = self.available_update {
+                            let badge_lbl = tr.updates_available_badge(&rel.version);
+                            if theme::primary_icon_button(ui, IconKind::QuickBolt, &badge_lbl).clicked() {
+                                self.update_modal_open = true;
+                                self.update_modal_opened_at = ctx.input(|i| i.time);
                             }
                         }
                         theme::pill_badge(ui, &self.active_metric_pill(), palette::ACCENT_WINE_SOFT);
@@ -1302,6 +1464,9 @@ impl eframe::App for GhostApp {
 
         // Compact Full-Width Leftover Review Modal (with Win11 Fluent motion)
         views::leftover_modal::show(self, ctx);
+
+        // GitHub Auto-Updater Modal (with Win11 Fluent motion)
+        self.show_update_modal(ctx);
 
         // Safety Confirmation Dialog (with Win11 Fluent motion)
         self.show_confirm_modal(ctx);
@@ -1382,6 +1547,137 @@ impl GhostApp {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn show_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.update_modal_open {
+            return;
+        }
+        let Some(rel) = self.available_update.clone() else {
+            self.update_modal_open = false;
+            return;
+        };
+
+        let tr = self.tr();
+        let eased = theme::modal_motion_progress(ctx, self.update_modal_opened_at);
+        let y_offset = theme::modal_glide_offset(eased);
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 120.0).clamp(480.0, 560.0);
+
+        theme::paint_modal_scrim(ctx, "ghost_update_scrim", egui::Order::Middle, eased);
+
+        let mut open = self.update_modal_open;
+        let mut close_clicked = false;
+        let mut install_clicked = false;
+        let mut github_clicked = false;
+
+        egui::Window::new(tr.updates_modal_title(&rel.version))
+            .id(egui::Id::new("ghost_auto_update_modal"))
+            .order(egui::Order::Middle)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .constrain_to(screen.shrink(16.0))
+            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
+            .min_width(modal_w)
+            .max_width(modal_w)
+            .show(ctx, |ui| {
+                ui.multiply_opacity(0.28 + 0.72 * eased);
+                ui.set_min_width(modal_w - 24.0);
+                ui.set_max_width(modal_w - 24.0);
+
+                theme::paint_modal_accent_bar(ui, eased);
+                ui.add_space(8.0);
+
+                // Version & size transition banner
+                Frame::new()
+                    .fill(palette::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0, palette::BORDER_WINE_GLOW))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        theme::aligned_row(ui, 26.0, |ui| {
+                            icons::paint_icon(ui, IconKind::QuickBolt, 16.0, palette::ACCENT_WINE_SOFT);
+                            let sz = if rel.asset_size_bytes > 0 {
+                                format_bytes(rel.asset_size_bytes)
+                            } else {
+                                "~3.7 MB".into()
+                            };
+                            ui.label(
+                                RichText::new(tr.updates_version_transition(updater::CURRENT_VERSION, &rel.version, &sz))
+                                    .strong()
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(tr.updates_sha256_note()).size(11.5).color(palette::TEXT_SECONDARY));
+                    });
+
+                ui.add_space(8.0);
+
+                // Scrollable release notes card
+                theme::card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        let notes = if rel.notes.trim().is_empty() {
+                            tr.updates_notes_empty()
+                        } else {
+                            rel.notes.trim()
+                        };
+                        ui.label(RichText::new(notes).size(12.0).color(palette::TEXT_PRIMARY));
+                    });
+                });
+
+                if self.update_downloading {
+                    ui.add_space(8.0);
+                    theme::aligned_row(ui, 24.0, |ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(palette::ACCENT_WINE_BRIGHT));
+                        ui.label(
+                            RichText::new(tr.updates_downloading(self.update_download_pct))
+                                .size(12.0)
+                                .color(palette::ACCENT_WINE_SOFT),
+                        );
+                    });
+                    ui.add(
+                        egui::ProgressBar::new((self.update_download_pct / 100.0).clamp(0.0, 1.0))
+                            .desired_width(ui.available_width())
+                            .show_percentage(),
+                    );
+                }
+
+                ui.add_space(10.0);
+                theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
+                    if theme::icon_button(ui, IconKind::ExternalLink, tr.updates_btn_release_notes(), None).clicked() {
+                        github_clicked = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(!self.update_downloading, |ui| {
+                            if theme::primary_icon_button(ui, IconKind::QuickBolt, tr.updates_btn_install()).clicked() {
+                                install_clicked = true;
+                            }
+                            if theme::secondary_button(ui, tr.updates_btn_later()).clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        if !open || (close_clicked && !self.update_downloading) {
+            self.update_modal_open = false;
+        }
+        if github_clicked {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &rel.html_url])
+                .creation_flags(win32::CREATE_NO_WINDOW)
+                .spawn();
+        }
+        if install_clicked {
+            self.spawn_download_and_apply_update();
         }
     }
 

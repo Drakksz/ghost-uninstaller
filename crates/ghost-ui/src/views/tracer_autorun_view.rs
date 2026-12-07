@@ -15,24 +15,27 @@ pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
                 ui.label(RichText::new(tr.tracer_banner_title()).size(15.0).strong().color(palette::ACCENT_WINE_SOFT));
                 ui.label(RichText::new(tr.tracer_banner_desc()).color(palette::TEXT_SECONDARY).size(12.0));
             });
+            let has_trace_sel = app.selected_trace_idx.is_some();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::secondary_button(ui, tr.btn_delete_trace()).clicked() {
-                    if let Some(idx) = app.selected_trace_idx {
-                        if let Some(t) = app.traces.get(idx).cloned() {
-                            app.store.delete_trace(&t.id);
-                            app.traces = app.store.load_all_traces();
-                            app.selected_trace_idx = None;
-                            app.status_text = tr.deleted_trace(&t.program_name);
+                ui.add_enabled_ui(has_trace_sel, |ui| {
+                    if theme::secondary_button(ui, tr.btn_delete_trace()).clicked() {
+                        if let Some(idx) = app.selected_trace_idx {
+                            if let Some(t) = app.traces.get(idx).cloned() {
+                                app.store.delete_trace(&t.id);
+                                app.traces = app.store.load_all_traces();
+                                app.selected_trace_idx = None;
+                                app.status_text = tr.deleted_trace(&t.program_name);
+                            }
                         }
                     }
-                }
-                if theme::danger_icon_button(ui, IconKind::Uninstall, tr.btn_traced_uninstall()).clicked() {
-                    if let Some(idx) = app.selected_trace_idx {
-                        if let Some(t) = app.traces.get(idx).cloned() {
-                            app.open_preloaded_trace_leftovers(&t);
+                    if theme::danger_icon_button(ui, IconKind::Uninstall, tr.btn_traced_uninstall()).clicked() {
+                        if let Some(idx) = app.selected_trace_idx {
+                            if let Some(t) = app.traces.get(idx).cloned() {
+                                app.open_preloaded_trace_leftovers(&t);
+                            }
                         }
                     }
-                }
+                });
                 if theme::primary_icon_button(ui, IconKind::Plus, tr.btn_install_trace()).clicked() {
                     if let Some(file) = rfd::FileDialog::new()
                         .add_filter(tr.filter_installers(), &["exe", "msi"])
@@ -51,6 +54,7 @@ pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .auto_shrink([false, false])
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::remainder().at_least(180.0))
             .column(Column::initial(135.0))
@@ -78,7 +82,12 @@ pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
                     let idx = row.index();
                     row.set_selected(app.selected_trace_idx == Some(idx));
                     let t = &app.traces[idx];
-                    row.col(|ui| { ui.add(egui::Label::new(&t.program_name).truncate()); });
+                    row.col(|ui| {
+                        let r = ui.add(egui::Label::new(&t.program_name).truncate());
+                        if !t.program_name.is_empty() {
+                            r.on_hover_text(&t.program_name);
+                        }
+                    });
                     row.col(|ui| {
                         ui.label(
                             RichText::new(t.completed_utc.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
@@ -88,7 +97,12 @@ pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
                     row.col(|ui| { ui.label(RichText::new(t.added_files.len().to_string()).color(palette::ACCENT_WINE_SOFT)); });
                     row.col(|ui| { ui.label(RichText::new(t.added_folders.len().to_string()).color(palette::ACCENT_WINE_SOFT)); });
                     row.col(|ui| { ui.label(RichText::new(t.added_registry_keys.len().to_string()).color(palette::ACCENT_VIOLET_SOFT)); });
-                    row.col(|ui| { ui.add(egui::Label::new(RichText::new(&t.installer_path).color(palette::TEXT_SECONDARY)).truncate()); });
+                    row.col(|ui| {
+                        let r = ui.add(egui::Label::new(RichText::new(&t.installer_path).color(palette::TEXT_SECONDARY)).truncate());
+                        if !t.installer_path.is_empty() {
+                            r.on_hover_text(&t.installer_path);
+                        }
+                    });
                     if row.response().clicked() {
                         app.selected_trace_idx = Some(idx);
                     }
@@ -100,11 +114,15 @@ pub fn show_traced(app: &mut GhostApp, ui: &mut Ui) {
 pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
 
+    let has_sel = app.selected_autorun_idx.is_some();
+    let has_exe = app
+        .selected_autorun_idx
+        .and_then(|idx| app.autoruns.get(idx))
+        .is_some_and(|e| !e.executable_path.is_empty());
+
     theme::win11_toolbar_frame().show(ui, |ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), CONTROL_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
+        theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+            ui.add_enabled_ui(has_sel, |ui| {
                 if theme::primary_icon_button(ui, IconKind::Power, tr.btn_enable_disable()).clicked() {
                     if let Some(idx) = app.selected_autorun_idx {
                         if let Some(entry) = app.autoruns.get_mut(idx) {
@@ -121,6 +139,8 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
                         }
                     }
                 }
+            });
+            ui.add_enabled_ui(has_sel && has_exe, |ui| {
                 if theme::icon_button(ui, IconKind::Folder, tr.btn_open_file_location(), None).clicked() {
                     if let Some(idx) = app.selected_autorun_idx {
                         if let Some(entry) = app.autoruns.get(idx) {
@@ -130,11 +150,11 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
                         }
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    theme::fluent_search_box(ui, &mut app.autorun_search, tr.search_autorun_hint(), 240.0);
-                });
-            },
-        );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                theme::fluent_search_box(ui, &mut app.autorun_search, tr.search_autorun_hint(), 240.0);
+            });
+        });
     });
 
     ui.add_space(8.0);
@@ -151,6 +171,7 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
+            .auto_shrink([false, false])
             .cell_layout(Layout::left_to_right(Align::Center))
             .column(Column::initial(88.0))
             .column(Column::initial(175.0).at_least(120.0))
@@ -177,9 +198,24 @@ pub fn show_autorun(app: &mut GhostApp, ui: &mut Ui) {
                         };
                         ui.label(RichText::new(lbl).color(col).strong());
                     });
-                    row.col(|ui| { ui.add(egui::Label::new(&a.name).truncate()); });
-                    row.col(|ui| { ui.label(RichText::new(&a.location_display).color(palette::ACCENT_VIOLET_SOFT)); });
-                    row.col(|ui| { ui.add(egui::Label::new(RichText::new(&a.command).color(palette::TEXT_SECONDARY)).truncate()); });
+                    row.col(|ui| {
+                        let r = ui.add(egui::Label::new(&a.name).truncate());
+                        if !a.name.is_empty() {
+                            r.on_hover_text(&a.name);
+                        }
+                    });
+                    row.col(|ui| {
+                        let r = ui.add(egui::Label::new(RichText::new(&a.location_display).color(palette::ACCENT_VIOLET_SOFT)).truncate());
+                        if !a.location_display.is_empty() {
+                            r.on_hover_text(&a.location_display);
+                        }
+                    });
+                    row.col(|ui| {
+                        let r = ui.add(egui::Label::new(RichText::new(&a.command).color(palette::TEXT_SECONDARY)).truncate());
+                        if !a.command.is_empty() {
+                            r.on_hover_text(&a.command);
+                        }
+                    });
                     if row.response().clicked() {
                         app.selected_autorun_idx = Some(idx);
                     }

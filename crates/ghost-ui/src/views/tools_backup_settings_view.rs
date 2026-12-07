@@ -5,6 +5,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Ri
 use egui_extras::{Column, TableBuilder};
 use ghost_core::models::{format_bytes, ScanMode};
 use ghost_core::system_tools;
+use ghost_core::updater;
 
 pub fn show_tools(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
@@ -123,39 +124,39 @@ pub fn show_tools(app: &mut GhostApp, ui: &mut Ui) {
 pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
 
+    let has_backup_sel = app.selected_backup_idx.is_some();
+
     theme::win11_toolbar_frame().show(ui, |ui| {
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), CONTROL_HEIGHT),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.label(RichText::new(tr.backups_heading()).strong().size(14.0));
-                if theme::primary_icon_button(ui, IconKind::Restore, tr.btn_new_restore_point()).clicked() {
-                    app.busy = true;
-                    app.status_text = tr.status_creating_restore_point().into();
-                    let tx = app.tx.clone();
-                    let store = app.store.clone();
-                    std::thread::spawn(move || {
-                        let (_, msg) = system_tools::create_restore_point(
-                            &store,
-                            &format!("Ghost Manual Restore Point ({})", chrono::Local::now().format("%Y-%m-%d %H:%M")),
-                        );
-                        let _ = tx.send(BgEvent::SimpleToast(msg));
-                    });
-                }
-                if theme::violet_icon_button(ui, IconKind::Plus, tr.btn_backup_hklm()).clicked() {
-                    app.busy = true;
-                    app.status_text = tr.status_exporting_hklm().into();
-                    let tx = app.tx.clone();
-                    let store = app.store.clone();
-                    std::thread::spawn(move || {
-                        let (_, _, msg) = system_tools::export_registry_backup(
-                            &store,
-                            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                            "Full_HKLM_Uninstall_Branch",
-                        );
-                        let _ = tx.send(BgEvent::SimpleToast(msg));
-                    });
-                }
+        theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+            ui.label(RichText::new(tr.backups_heading()).strong().size(14.0));
+            if theme::primary_icon_button(ui, IconKind::Restore, tr.btn_new_restore_point()).clicked() {
+                app.busy = true;
+                app.status_text = tr.status_creating_restore_point().into();
+                let tx = app.tx.clone();
+                let store = app.store.clone();
+                std::thread::spawn(move || {
+                    let (_, msg) = system_tools::create_restore_point(
+                        &store,
+                        &format!("Ghost Manual Restore Point ({})", chrono::Local::now().format("%Y-%m-%d %H:%M")),
+                    );
+                    let _ = tx.send(BgEvent::SimpleToast(msg));
+                });
+            }
+            if theme::violet_icon_button(ui, IconKind::Plus, tr.btn_backup_hklm()).clicked() {
+                app.busy = true;
+                app.status_text = tr.status_exporting_hklm().into();
+                let tx = app.tx.clone();
+                let store = app.store.clone();
+                std::thread::spawn(move || {
+                    let (_, _, msg) = system_tools::export_registry_backup(
+                        &store,
+                        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                        "Full_HKLM_Uninstall_Branch",
+                    );
+                    let _ = tx.send(BgEvent::SimpleToast(msg));
+                });
+            }
+            ui.add_enabled_ui(has_backup_sel, |ui| {
                 if theme::secondary_button(ui, tr.btn_restore_selected()).clicked() {
                     if let Some(idx) = app.selected_backup_idx {
                         if let Some(rec) = app.backups.get(idx).cloned() {
@@ -176,8 +177,8 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
                         }
                     }
                 }
-            },
-        );
+            });
+        });
     });
 
     ui.add_space(6.0);
@@ -188,6 +189,7 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
+                .auto_shrink([false, false])
                 .max_scroll_height(half_h)
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::initial(135.0))
@@ -221,14 +223,24 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
                             );
                         });
                         row.col(|ui| { ui.label(RichText::new(tr.backup_kind_label(&b.kind)).color(palette::ACCENT_WINE_SOFT)); });
-                        row.col(|ui| { ui.add(egui::Label::new(&b.description).truncate()); });
+                        row.col(|ui| {
+                            let r = ui.add(egui::Label::new(&b.description).truncate());
+                            if !b.description.is_empty() {
+                                r.on_hover_text(&b.description);
+                            }
+                        });
                         row.col(|ui| {
                             ui.label(
                                 RichText::new(if b.size_bytes > 0 { format_bytes(b.size_bytes) } else { "—".into() })
                                     .color(palette::TEXT_SECONDARY),
                             );
                         });
-                        row.col(|ui| { ui.add(egui::Label::new(RichText::new(&b.file_path).color(palette::TEXT_MUTED)).truncate()); });
+                        row.col(|ui| {
+                            let r = ui.add(egui::Label::new(RichText::new(&b.file_path).color(palette::TEXT_MUTED)).truncate());
+                            if !b.file_path.is_empty() {
+                                r.on_hover_text(&b.file_path);
+                            }
+                        });
                         if row.response().clicked() {
                             app.selected_backup_idx = Some(idx);
                         }
@@ -253,6 +265,7 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
+                .auto_shrink([false, false])
                 .cell_layout(Layout::left_to_right(Align::Center))
                 .column(Column::initial(135.0))
                 .column(Column::initial(135.0))
@@ -284,7 +297,12 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
                             );
                         });
                         row.col(|ui| { ui.label(RichText::new(&h.action_type).color(palette::ACCENT_VIOLET_SOFT)); });
-                        row.col(|ui| { ui.add(egui::Label::new(&h.program_name).truncate()); });
+                        row.col(|ui| {
+                            let r = ui.add(egui::Label::new(&h.program_name).truncate());
+                            if !h.program_name.is_empty() {
+                                r.on_hover_text(&h.program_name);
+                            }
+                        });
                         row.col(|ui| { ui.label(h.leftovers_removed.to_string()); });
                         row.col(|ui| {
                             ui.label(
@@ -292,7 +310,12 @@ pub fn show_backups(app: &mut GhostApp, ui: &mut Ui) {
                                     .color(palette::SUCCESS),
                             );
                         });
-                        row.col(|ui| { ui.add(egui::Label::new(RichText::new(&h.notes).color(palette::TEXT_SECONDARY)).truncate()); });
+                        row.col(|ui| {
+                            let r = ui.add(egui::Label::new(RichText::new(&h.notes).color(palette::TEXT_SECONDARY)).truncate());
+                            if !h.notes.is_empty() {
+                                r.on_hover_text(&h.notes);
+                            }
+                        });
                     });
                 });
         });
@@ -303,8 +326,12 @@ pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
     let tr = app.tr();
 
     egui::ScrollArea::vertical().show(ui, |ui| {
+        let card_w = (ui.available_width() - 28.0).clamp(520.0, 760.0);
+
+        // Card 1: General Settings
         theme::card_frame().show(ui, |ui| {
-            ui.set_max_width(740.0);
+            ui.set_min_width(card_w);
+            ui.set_max_width(card_w);
             ui.label(RichText::new(tr.settings_heading()).size(17.0).strong().color(palette::ACCENT_WINE_SOFT));
             ui.add_space(12.0);
 
@@ -322,11 +349,12 @@ pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
             ui.label(RichText::new(tr.portable_dir_label()).color(palette::TEXT_SECONDARY));
             theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
                 let mut dir_str = app.store.root_dir.to_string_lossy().to_string();
+                let dir_w = (card_w - 150.0).clamp(320.0, 560.0);
                 ui.add_enabled(
                     false,
                     egui::TextEdit::singleline(&mut dir_str)
-                        .desired_width(480.0)
-                        .min_size(egui::vec2(480.0, CONTROL_HEIGHT))
+                        .desired_width(dir_w)
+                        .min_size(egui::vec2(dir_w, CONTROL_HEIGHT))
                         .vertical_align(Align::Center),
                 );
                 if theme::icon_button(ui, IconKind::Folder, tr.open_folder(), None).clicked() {
@@ -351,6 +379,7 @@ pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
             theme::fluent_checkbox(ui, &mut app.settings.create_registry_backup_before_uninstall, tr.chk_auto_reg_backup());
             theme::fluent_checkbox(ui, &mut app.settings.create_restore_point_before_uninstall, tr.chk_auto_restore_point());
             theme::fluent_checkbox(ui, &mut app.settings.shell_context_menu_enabled, tr.chk_shell_context_menu());
+            theme::fluent_checkbox(ui, &mut app.settings.auto_check_updates, tr.chk_auto_check_updates());
 
             ui.add_space(14.0);
             if theme::primary_icon_button(ui, IconKind::Check, tr.btn_save_settings()).clicked() {
@@ -374,5 +403,82 @@ pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
                 }
             }
         });
+
+        ui.add_space(12.0);
+
+        // Card 2: Software Updates & About
+        theme::card_frame().show(ui, |ui| {
+            ui.set_min_width(card_w);
+            ui.set_max_width(card_w);
+
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                icons::paint_icon(ui, IconKind::Refresh, 16.0, palette::ACCENT_VIOLET_SOFT);
+                ui.label(RichText::new(tr.updates_heading()).size(16.5).strong().color(palette::ACCENT_WINE_SOFT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::pill_badge(
+                        ui,
+                        &tr.updates_current_version(updater::CURRENT_VERSION),
+                        palette::ACCENT_VIOLET_SOFT,
+                    );
+                });
+            });
+
+            ui.add_space(8.0);
+
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                let busy = app.update_checking || app.update_downloading;
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(palette::ACCENT_WINE_BRIGHT));
+                    ui.label(RichText::new(&app.update_status_text).color(palette::ACCENT_WINE_SOFT).size(12.5));
+                } else if app.available_update.is_some() {
+                    theme::pill_badge_with_icon(ui, IconKind::QuickBolt, &app.update_status_text, palette::ACCENT_WINE_SOFT);
+                } else if app.update_status_text == tr.updates_up_to_date(updater::CURRENT_VERSION) {
+                    theme::pill_badge_with_icon(ui, IconKind::Check, &app.update_status_text, palette::SUCCESS);
+                } else if app.update_status_text == tr.updates_no_release_yet() {
+                    theme::pill_badge(ui, &app.update_status_text, palette::TEXT_SECONDARY);
+                } else {
+                    theme::pill_badge_with_icon(ui, IconKind::Warning, &app.update_status_text, palette::WARNING);
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr.updates_sha256_note()).size(11.5).color(palette::TEXT_MUTED));
+            ui.add_space(12.0);
+
+            theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
+                let busy = app.update_checking || app.update_downloading;
+                ui.add_enabled_ui(!busy, |ui| {
+                    if theme::primary_icon_button(ui, IconKind::Refresh, tr.updates_btn_check()).clicked() {
+                        app.spawn_check_updates(false);
+                    }
+                });
+                if app.available_update.is_some() {
+                    ui.add_enabled_ui(!app.update_downloading, |ui| {
+                        if theme::violet_icon_button(ui, IconKind::QuickBolt, tr.updates_btn_install()).clicked() {
+                            app.update_modal_open = true;
+                            app.update_modal_opened_at = ui.ctx().input(|i| i.time);
+                        }
+                    });
+                }
+                if theme::icon_button(ui, IconKind::ExternalLink, tr.updates_btn_open_github(), Some(palette::ACCENT_VIOLET_SOFT)).clicked() {
+                    open_external_url(updater::GITHUB_REPO_URL);
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new(tr.footer_copyright()).size(11.5).color(palette::TEXT_MUTED));
+        });
     });
+}
+
+fn open_external_url(url: &str) {
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", "start", "", url]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.spawn();
 }

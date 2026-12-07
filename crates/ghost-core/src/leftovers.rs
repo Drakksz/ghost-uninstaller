@@ -1041,16 +1041,21 @@ fn collides_with_peer_folder(candidate: &str, peer_folders: &[String]) -> bool {
     })
 }
 
+fn normalize_fs_path_str(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        s = stripped.to_string();
+    }
+    s.trim_end_matches('\\').to_lowercase()
+}
+
 pub fn is_protected_folder_path(path: &Path, custom_exclusions: &[String]) -> bool {
-    let norm = path.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let norm = normalize_fs_path_str(&path.to_string_lossy());
     if norm.len() <= 3 {
         return true;
     }
 
-    let win_dir = std::env::var("WINDIR")
-        .unwrap_or_else(|_| r"C:\Windows".into())
-        .trim_end_matches(['\\', '/'])
-        .to_lowercase();
+    let win_dir = normalize_fs_path_str(&std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()));
     if norm == win_dir || norm.starts_with(&format!(r"{win_dir}\")) {
         return true;
     }
@@ -1065,7 +1070,8 @@ pub fn is_protected_folder_path(path: &Path, custom_exclusions: &[String]) -> bo
     ];
     for var in critical_vars {
         if let Ok(val) = std::env::var(var) {
-            if norm == val.trim_end_matches(['\\', '/']).to_lowercase() {
+            let v = normalize_fs_path_str(&val);
+            if !v.is_empty() && norm == v {
                 return true;
             }
         }
@@ -1073,15 +1079,15 @@ pub fn is_protected_folder_path(path: &Path, custom_exclusions: &[String]) -> bo
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let exe_dir = dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-            if norm == exe_dir || norm.starts_with(&format!(r"{exe_dir}\")) {
+            let exe_dir = normalize_fs_path_str(&dir.to_string_lossy());
+            if !exe_dir.is_empty() && (norm == exe_dir || norm.starts_with(&format!(r"{exe_dir}\"))) {
                 return true;
             }
         }
     }
 
     for excl in custom_exclusions {
-        let e = excl.trim_end_matches(['\\', '/']).to_lowercase();
+        let e = normalize_fs_path_str(excl);
         if !e.is_empty() && (norm == e || norm.starts_with(&format!(r"{e}\"))) {
             return true;
         }
@@ -1184,7 +1190,7 @@ pub fn parse_registry_path(full_path: &str) -> Option<(winreg::HKEY, String)> {
         "HKCR" | "HKEY_CLASSES_ROOT" => HKEY_CLASSES_ROOT,
         _ => return None,
     };
-    Some((hive, sub.trim_start_matches('\\').to_string()))
+    Some((hive, sub.trim_matches('\\').to_string()))
 }
 
 fn strip_noise_and_versions(input: &str) -> String {

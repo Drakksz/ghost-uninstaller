@@ -39,8 +39,8 @@ impl Tr {
 
     pub fn footer_copyright(&self) -> &'static str {
         self.pick(
-            "Ghost Uninstaller v1.0 • MIT Open Source",
-            "Ghost Uninstaller v1.0 • Código Aberto MIT",
+            concat!("Ghost Uninstaller v", env!("CARGO_PKG_VERSION"), " • MIT Open Source"),
+            concat!("Ghost Uninstaller v", env!("CARGO_PKG_VERSION"), " • Código Aberto MIT"),
         )
     }
 
@@ -1944,5 +1944,122 @@ impl Tr {
 
     pub fn wizard_btn_finish(&self) -> &'static str {
         self.pick("Finish", "Concluir")
+    }
+
+    // -------------------------------------------------------------------------
+    // Auto-Updater & About (EN & PT-BR)
+    // -------------------------------------------------------------------------
+
+    pub fn chk_auto_check_updates(&self) -> &'static str {
+        self.pick(
+            "Automatically check GitHub Releases for updates on startup",
+            "Verificar automaticamente atualizações no GitHub ao iniciar",
+        )
+    }
+
+    pub fn updates_heading(&self) -> &'static str {
+        self.pick("Software Updates & About", "Atualizações e Sobre")
+    }
+
+    pub fn updates_current_version(&self, ver: &str) -> String {
+        match self.0 {
+            Language::En => format!("Installed version: v{ver}"),
+            Language::PtBr => format!("Versão instalada: v{ver}"),
+        }
+    }
+
+    pub fn updates_checking(&self) -> &'static str {
+        self.pick("Checking GitHub Releases...", "Verificando atualizações no GitHub...")
+    }
+
+    pub fn updates_up_to_date(&self, ver: &str) -> String {
+        match self.0 {
+            Language::En => format!("Up to date (v{ver})"),
+            Language::PtBr => format!("Atualizado (v{ver})"),
+        }
+    }
+
+    pub fn updates_available_badge(&self, ver: &str) -> String {
+        match self.0 {
+            Language::En => format!("Update v{ver}"),
+            Language::PtBr => format!("Atualizar v{ver}"),
+        }
+    }
+
+    pub fn updates_available_status(&self, ver: &str) -> String {
+        match self.0 {
+            Language::En => format!("New version v{ver} is available!"),
+            Language::PtBr => format!("Nova versão v{ver} disponível!"),
+        }
+    }
+
+    pub fn updates_no_release_yet(&self) -> &'static str {
+        self.pick("No published release found yet.", "Nenhuma release publicada ainda.")
+    }
+
+    pub fn updates_btn_check(&self) -> &'static str {
+        self.pick("Check for Updates", "Verificar Atualizações")
+    }
+
+    pub fn updates_btn_install(&self) -> &'static str {
+        self.pick("Download & Install", "Baixar e Instalar")
+    }
+
+    pub fn updates_btn_later(&self) -> &'static str {
+        self.pick("Later", "Depois")
+    }
+
+    pub fn updates_btn_open_github(&self) -> &'static str {
+        self.pick("GitHub Repository", "Repositório GitHub")
+    }
+
+    pub fn updates_btn_release_notes(&self) -> &'static str {
+        self.pick("View on GitHub", "Ver no GitHub")
+    }
+
+    pub fn updates_modal_title(&self, ver: &str) -> String {
+        match self.0 {
+            Language::En => format!("Update Available — Ghost Uninstaller v{ver}"),
+            Language::PtBr => format!("Atualização Disponível — Ghost Uninstaller v{ver}"),
+        }
+    }
+
+    pub fn updates_version_transition(&self, current: &str, latest: &str, size: &str) -> String {
+        match self.0 {
+            Language::En => format!("v{current} -> v{latest}  •  Portable Windows x64 ({size})"),
+            Language::PtBr => format!("v{current} -> v{latest}  •  Portátil Windows x64 ({size})"),
+        }
+    }
+
+    pub fn updates_sha256_note(&self) -> &'static str {
+        self.pick(
+            "Verified via HTTPS + SHA-256 checksum. Ghost Uninstaller will swap and restart automatically.",
+            "Verificado via HTTPS + SHA-256. O Ghost Uninstaller atualizará e reiniciará automaticamente.",
+        )
+    }
+
+    pub fn updates_downloading(&self, pct: f32) -> String {
+        match self.0 {
+            Language::En => format!("Downloading and verifying update... {pct:.0}%"),
+            Language::PtBr => format!("Baixando e verificando atualização... {pct:.0}%"),
+        }
+    }
+
+    pub fn updates_applying(&self) -> &'static str {
+        self.pick(
+            "Update verified! Launching new version...",
+            "Atualização verificada! Iniciando nova versão...",
+        )
+    }
+
+    pub fn updates_failed(&self, err: &str) -> String {
+        match self.0 {
+            Language::En => format!("Update check/install failed: {err}"),
+            Language::PtBr => format!("Falha na atualização: {err}"),
+        }
+    }
+
+    pub fn updates_notes_empty(&self) -> &'static str {
+        self.pick("No release notes provided.", "Sem notas de lançamento.")
     }
 }

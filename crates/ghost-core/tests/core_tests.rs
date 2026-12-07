@@ -16,6 +16,10 @@ use ghost_core::shredder::{shred_paths, shred_single_file};
 use ghost_core::store::AppDataStore;
 use ghost_core::system_tools::windows_tools_catalog;
 use ghost_core::tracer::{begin_trace, finalize_trace};
+use ghost_core::updater::{
+    is_newer_version, is_trusted_github_https_url, parse_semver, parse_sha256sums_for_asset,
+    sha256_hex,
+};
 use ghost_core::win32::{
     build_start_menu_shortcut_index, expand_env_vars, extract_program_icon_for_app,
     extract_program_icon_rgba, pack_msi_guid, resolve_display_icon_path,
@@ -388,6 +392,7 @@ fn test_app_settings_deserializes_legacy_json_without_language() {
 
     let parsed: AppSettings = serde_json::from_str(legacy_json).expect("legacy settings.json must deserialize");
     assert_eq!(parsed.language, Language::En);
+    assert!(parsed.auto_check_updates);
     assert_eq!(parsed.default_scan_mode, ScanMode::Advanced);
     assert!(!parsed.send_leftovers_to_recycle_bin);
     assert!(parsed.create_restore_point_before_uninstall);
@@ -564,6 +569,10 @@ fn test_safelist_edge_cases_and_wildcard_globs() {
     ));
     assert!(is_protected_registry_path(r"HKCR\CLSID\{00000000-0000-0000-0000-000000000000}", &[]));
     assert!(is_protected_registry_path(r"HKCU\SOFTWARE\Policies\Microsoft", &[]));
+
+    // Forward-slash and \\?\ extended-path prefixes must also be blocked by folder safelist
+    assert!(is_protected_folder_path(Path::new("C:/Windows/System32"), &[]));
+    assert!(is_protected_folder_path(Path::new(r"\\?\C:\Windows"), &[]));
 
     // Shredder must refuse individual files inside C:\Windows
     assert!(shred_single_file(Path::new(r"C:\Windows\regedit.exe"), ShredAlgorithm::SingleZero).is_err());
@@ -779,4 +788,110 @@ fn test_live_installed_programs_icon_extraction_coverage() {
             programs.len()
         );
     }
+}
+
+#[test]
+fn test_updater_semver_and_sha256_and_checksums() {
+    // 1. Semver parsing & comparison
+    assert_eq!(parse_semver("1.0.0"), Some((1, 0, 0)));
+    assert_eq!(parse_semver("v1.0.1"), Some((1, 0, 1)));
+    assert_eq!(parse_semver("V2.4"), Some((2, 4, 0)));
+    assert_eq!(parse_semver("v1.0.0-rc1"), Some((1, 0, 0)));
+    assert_eq!(parse_semver("1.2.3+build.9"), Some((1, 2, 3)));
+    assert_eq!(parse_semver("1.2.3.invalid"), None);
+    assert_eq!(parse_semver("not-a-version"), None);
+
+    assert!(is_newer_version("1.0.0", "v1.0.1"));
+    assert!(!is_newer_version("1.0.0", "1.0.0"));
+    assert!(!is_newer_version("1.2.0", "1.1.9"));
+    assert!(!is_newer_version("1.0.0", "v1.0.0-rc1"));
+    assert!(is_newer_version("v1.0.0-rc1", "1.0.0"));
+
+    // 2. FIPS 180-4 SHA-256 test vectors (0-byte, 3-byte, and 56-byte multi-block boundary)
+    assert_eq!(
+        sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+
+    // 3. SHA256SUMS.txt parsing across Linux, Windows, CRLF, BOM, leading ./ or *, comments & uppercase hex
+    let digest_a = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    let digest_b = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    let linux_sums = format!(
+        "# Ghost Uninstaller release checksums\n\
+         MALFORMED_HEADER_LINE\n\
+         {digest_b}  other-file.zip\n\
+         {digest_a}  ghost-uninstaller.exe\n"
+    );
+    assert_eq!(
+        parse_sha256sums_for_asset(&linux_sums, "ghost-uninstaller.exe").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+
+    let win_bom_crlf = format!(
+        "\u{feff}# PowerShell / GNU binary mode with CRLF and relative path\r\n\
+         {digest_a} *./dist/ghost-uninstaller.exe\r\n\
+         {digest_b} *.\\Ghost Uninstaller Portable.exe\r\n"
+    );
+    assert_eq!(
+        parse_sha256sums_for_asset(&win_bom_crlf, "GHOST-UNINSTALLER.EXE").as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert_eq!(
+        parse_sha256sums_for_asset(&win_bom_crlf, "Ghost Uninstaller Portable.exe").as_deref(),
+        Some(digest_b)
+    );
+    assert!(parse_sha256sums_for_asset(&win_bom_crlf, "missing.exe").is_none());
+
+    // 4. Trusted GitHub HTTPS URL allowlist & spoofing rejection
+    assert!(is_trusted_github_https_url(
+        "https://api.github.com/repos/Drakksz/ghost-uninstaller/releases/latest"
+    ));
+    assert!(is_trusted_github_https_url(
+        "https://github.com/Drakksz/ghost-uninstaller/releases/download/v1.0.1/ghost-uninstaller.exe"
+    ));
+    assert!(is_trusted_github_https_url(
+        "https://objects.githubusercontent.com/github-production-release-asset-2e65be/file.exe?sig=abc"
+    ));
+    assert!(is_trusted_github_https_url(
+        "HTTPS://GITHUB.COM/Drakksz/ghost-uninstaller/releases/download/v1.0.1/ghost-uninstaller.exe"
+    ));
+
+    // Must strictly REJECT insecure HTTP, lookalike domains, userinfo `@`, query/fragment/backslash spoofing, non-443 ports & IPv6
+    assert!(!is_trusted_github_https_url(
+        "http://github.com/Drakksz/ghost-uninstaller/releases/latest"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://evilgithub.com/Drakksz/ghost-uninstaller/releases/latest"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://github.com@evil.com/ghost-uninstaller.exe"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://evil.com@objects.githubusercontent.com/ghost-uninstaller.exe"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://evil.com?host=.githubusercontent.com"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://evil.com#.githubusercontent.com"
+    ));
+    assert!(!is_trusted_github_https_url(
+        r"https://evil.com\.githubusercontent.com/ghost.exe"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://.githubusercontent.com/ghost.exe"
+    ));
+    assert!(!is_trusted_github_https_url(
+        "https://github.com:8443/Drakksz/ghost-uninstaller"
+    ));
+    assert!(!is_trusted_github_https_url("https://[::1]/ghost.exe"));
 }
