@@ -2244,12 +2244,18 @@ impl Tr {
         self.pick("Remove Broken Entry", "Remover Entrada Quebrada")
     }
 
-    pub fn confirm_remove_broken_body(&self, name: &str) -> String {
-        match self.0 {
-            Language::En => format!(
+    pub fn confirm_remove_broken_body(&self, name: &str, needs_uac: bool) -> String {
+        match (self.0, needs_uac) {
+            (Language::En, true) => format!(
+                "Delete orphaned Uninstall registry entry for '{name}'?\n\nA .reg backup will be created automatically first. Windows will prompt for Administrator permission (UAC) to remove this HKLM key."
+            ),
+            (Language::En, false) => format!(
                 "Delete orphaned Uninstall registry entry for '{name}'?\n\nA .reg backup will be created automatically first."
             ),
-            Language::PtBr => format!(
+            (Language::PtBr, true) => format!(
+                "Remover a entrada órfã do Registro para '{name}'?\n\nUm backup .reg será criado automaticamente antes. O Windows solicitará permissão de Administrador (UAC) para remover esta chave em HKLM."
+            ),
+            (Language::PtBr, false) => format!(
                 "Remover a entrada órfã do Registro para '{name}'?\n\nUm backup .reg será criado automaticamente antes."
             ),
         }
@@ -2600,14 +2606,27 @@ impl Tr {
         self.pick("Remove All Broken Entries", "Remover Todas Entradas Quebradas")
     }
 
-    pub fn confirm_clean_all_broken_body(&self, count: usize) -> String {
-        match self.0 {
-            Language::En => format!(
+    pub fn confirm_clean_all_broken_body(&self, count: usize, needs_uac: bool) -> String {
+        match (self.0, needs_uac) {
+            (Language::En, true) => format!(
+                "Remove all {count} orphaned/broken Uninstall registry entry(ies)?\n\nA safety .reg backup will be created for each entry first. Windows will ask for Administrator permission (UAC) because these entries are stored in HKLM."
+            ),
+            (Language::En, false) => format!(
                 "Remove all {count} orphaned/broken Uninstall registry entry(ies)?\n\nA safety .reg backup will be created for each entry before deletion."
             ),
-            Language::PtBr => format!(
+            (Language::PtBr, true) => format!(
+                "Remover todas as {count} entrada(s) quebrada(s) do Registro?\n\nUm backup .reg será salvo antes para cada entrada. O Windows solicitará permissão de Administrador (UAC) pois estas chaves ficam em HKLM."
+            ),
+            (Language::PtBr, false) => format!(
                 "Remover todas as {count} entrada(s) quebrada(s) do Registro?\n\nUm backup .reg de segurança será salvo automaticamente para cada entrada antes de excluir."
             ),
+        }
+    }
+
+    pub fn status_removing_broken(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Removing {count} broken Uninstall entry(ies)..."),
+            Language::PtBr => format!("Removendo {count} entrada(s) quebrada(s)..."),
         }
     }
 

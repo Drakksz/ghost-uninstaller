@@ -11,7 +11,7 @@ use winreg::RegKey;
 /// Win32 process creation flag to suppress flashing console windows for background tools.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, WAIT_TIMEOUT};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
@@ -26,18 +26,20 @@ use windows_sys::Win32::System::RestartManager::{
     RmEndSession, RmGetList, RmRegisterResources, RmStartSession, RM_PROCESS_INFO,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::{
-    ExtractIconExW, SHEmptyRecycleBinW, SHFileOperationW, SHGetFileInfoW, ShellExecuteW,
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHERB_NOCONFIRMATION,
-    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON,
+    ExtractIconExW, SHEmptyRecycleBinW, SHFileOperationW, SHGetFileInfoW, ShellExecuteExW,
+    ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHFILEINFOW, SHFILEOPSTRUCTW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, FindWindowW, GetAncestor, GetCursorPos, GetIconInfo, GetWindowTextW,
     GetWindowThreadProcessId, LoadImageW, WindowFromPoint, GA_ROOT, HICON, ICONINFO, IMAGE_ICON,
-    LR_LOADFROMFILE, SW_SHOWNORMAL,
+    LR_LOADFROMFILE, SW_HIDE, SW_SHOWNORMAL,
 };
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -1151,6 +1153,46 @@ pub fn restart_elevated(args: &str) -> bool {
             SW_SHOWNORMAL,
         );
         (hinst as isize) > 32
+    }
+}
+
+/// Run the current executable elevated via UAC (`runas`, hidden window) and wait up to 60s for its exit code.
+pub fn run_self_elevated_and_wait(args: &str) -> Result<u32, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not resolve current executable path: {e}"))?;
+    let verb = to_wide_null("runas");
+    let file = to_wide_null(&exe.to_string_lossy());
+    let params = to_wide_null(args);
+
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb.as_ptr();
+        sei.lpFile = file.as_ptr();
+        sei.lpParameters = params.as_ptr();
+        sei.nShow = SW_HIDE;
+
+        if ShellExecuteExW(&mut sei) == 0 {
+            return Err("UAC elevation was canceled or denied by Windows.".into());
+        }
+
+        if sei.hProcess.is_null() {
+            return Ok(0);
+        }
+
+        let wait_status = WaitForSingleObject(sei.hProcess, 60_000);
+        let mut exit_code: u32 = 1;
+        let got_code = GetExitCodeProcess(sei.hProcess, &mut exit_code) != 0;
+        CloseHandle(sei.hProcess);
+
+        if wait_status == WAIT_TIMEOUT {
+            return Err("Elevated helper timed out after 60 seconds.".into());
+        }
+        if !got_code {
+            return Err("Could not query exit code of elevated helper.".into());
+        }
+        Ok(exit_code)
     }
 }
 

@@ -5,7 +5,9 @@ use crate::models::{
 use crate::win32;
 use std::collections::HashSet;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use walkdir::WalkDir;
 use winreg::enums::{
     HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE,
@@ -1163,10 +1165,34 @@ pub fn delete_registry_key(full_path: &str) -> bool {
     };
     let parent_path = &sub[..pos];
     let child_name = &sub[pos + 1..];
-    match RegKey::predef(hive).open_subkey_with_flags(parent_path, KEY_WRITE | KEY_WOW64_64KEY) {
+    if child_name.is_empty() {
+        return false;
+    }
+
+    let direct_ok = match RegKey::predef(hive)
+        .open_subkey_with_flags(parent_path, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
+    {
         Ok(parent) => parent.delete_subkey_all(child_name).is_ok(),
         Err(_) => false,
+    };
+
+    if direct_ok && !registry_key_exists(full_path) {
+        return true;
     }
+
+    let short_hive = match hive {
+        HKEY_LOCAL_MACHINE => "HKLM",
+        HKEY_CURRENT_USER => "HKCU",
+        HKEY_CLASSES_ROOT => "HKCR",
+        _ => return false,
+    };
+    let normalized_full = format!(r"{short_hive}\{sub}");
+    let _ = Command::new("reg.exe")
+        .creation_flags(win32::CREATE_NO_WINDOW)
+        .args(["delete", &normalized_full, "/f", "/reg:64"])
+        .output();
+
+    !registry_key_exists(full_path)
 }
 
 pub fn delete_registry_value(full_path_with_val: &str) -> bool {

@@ -7,7 +7,7 @@ use ghost_core::junk::{
 use ghost_core::leftovers::{
     extract_pwa_app_id, extract_search_tokens, is_browser_web_app, is_protected_folder_path,
     is_protected_registry_path, is_vendor_root_folder, is_vendor_root_reg_path, matches_any_token,
-    parse_registry_path, scan_leftovers_with_context, ScanContext,
+    parse_registry_path, registry_key_exists, scan_leftovers_with_context, ScanContext,
 };
 use ghost_core::models::{
     format_bytes, AppSettings, InstalledProgram, JunkFileItem, Language, ScanMode, ShredAlgorithm,
@@ -16,7 +16,7 @@ use ghost_core::models::{
 use ghost_core::programs::{
     classify_program, deduplicate_programs, export_programs, get_installed_programs,
     is_entry_broken, remove_broken_entries_batch, remove_uninstall_entry_only,
-    run_modify_or_repair, split_command_line,
+    run_elevated_uninstall_key_delete_manifest, run_modify_or_repair, split_command_line,
 };
 use ghost_core::shredder::{shred_paths, shred_single_file};
 use ghost_core::store::AppDataStore;
@@ -1377,4 +1377,38 @@ fn test_remove_broken_entries_batch_skips_healthy_and_blocks_protected() {
     assert_eq!(failed1, 1);
     assert!(msg1.contains("1 failed"));
     assert!(store.load_history().is_empty(), "Refused entry must not pollute audit history");
+}
+
+#[test]
+fn test_elevated_uninstall_manifest_refuses_non_uninstall_keys() {
+    let dir = TempDir::new().unwrap();
+    let manifest = dir.path().join("bad_keys_manifest.txt");
+
+    // Mix of protected non-Uninstall keys (including the Uninstall root itself) — all must be refused
+    fs::write(
+        &manifest,
+        "HKLM\\SOFTWARE\\Microsoft\\Windows\n\
+         HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\n\
+         HKCU\\SOFTWARE\\GhostNonUninstallKey\n",
+    )
+    .unwrap();
+
+    let failures = run_elevated_uninstall_key_delete_manifest(&manifest);
+    assert_eq!(failures, 3, "Every non-direct-Uninstall key in manifest must be refused");
+    assert!(!manifest.exists(), "Manifest file must always be cleaned up after execution");
+    assert!(
+        registry_key_exists(r"HKLM\SOFTWARE\Microsoft\Windows"),
+        "Protected Windows key must remain untouched"
+    );
+
+    // Valid direct Uninstall entry that is already absent should succeed cleanly with 0 failures
+    let clean_manifest = dir.path().join("absent_uninstall_manifest.txt");
+    fs::write(
+        &clean_manifest,
+        "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\__GhostNonExistentTestEntry_999__\n",
+    )
+    .unwrap();
+    let ok_code = run_elevated_uninstall_key_delete_manifest(&clean_manifest);
+    assert_eq!(ok_code, 0);
+    assert!(!clean_manifest.exists());
 }

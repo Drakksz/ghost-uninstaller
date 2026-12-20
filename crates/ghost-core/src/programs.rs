@@ -437,8 +437,81 @@ pub fn run_modify_or_repair(program: &InstalledProgram) -> (bool, String) {
     }
 }
 
+fn is_hklm_registry_path(reg_path: &str) -> bool {
+    let upper = reg_path.trim().to_ascii_uppercase();
+    upper.starts_with(r"HKLM\") || upper.starts_with(r"HKEY_LOCAL_MACHINE\")
+}
+
+fn record_removed_entry_history(store: &AppDataStore, program: &InstalledProgram, reg_path: &str, backed_up: bool) {
+    store.append_history(UninstallHistoryEntry {
+        id: short_id(),
+        timestamp_utc: Utc::now(),
+        program_name: program.display_name.clone(),
+        publisher: program.publisher.clone(),
+        action_type: "RemoveRegistryEntry".into(),
+        leftovers_removed: 1,
+        bytes_freed: 0,
+        notes: if backed_up {
+            format!("Removed Uninstall registry entry ({reg_path}); .reg backup saved.")
+        } else {
+            format!("Removed Uninstall registry entry ({reg_path}).")
+        },
+    });
+}
+
+fn elevated_delete_hklm_uninstall_keys(keys: &[&str]) -> Result<(), String> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let manifest_path = std::env::temp_dir().join(format!("ghost_del_keys_{}.txt", short_id()));
+    let content = keys.join("\n");
+    std::fs::write(&manifest_path, content)
+        .map_err(|e| format!("Could not write elevated delete manifest: {e}"))?;
+
+    let args = format!("--elevated-delete-uninstall-keys \"{}\"", manifest_path.display());
+    let res = win32::run_self_elevated_and_wait(&args);
+    let _ = std::fs::remove_file(&manifest_path);
+
+    res.map(|_| ())
+}
+
+/// Headless elevated worker: deletes ONLY validated direct Uninstall registry entries listed
+/// (one per line) in `manifest_path`, removes the manifest file afterward, and returns `0` if
+/// every listed entry was deleted (or already absent), or the count of failed/refused lines.
+pub fn run_elevated_uninstall_key_delete_manifest(manifest_path: &Path) -> u32 {
+    let raw = match std::fs::read_to_string(manifest_path) {
+        Ok(content) => content,
+        Err(_) => {
+            let _ = std::fs::remove_file(manifest_path);
+            return 1;
+        }
+    };
+
+    let mut failures: u32 = 0;
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let key_path = line.trim();
+        if key_path.is_empty() {
+            continue;
+        }
+        if !leftovers::is_direct_uninstall_entry(key_path) {
+            failures = failures.saturating_add(1);
+            continue;
+        }
+        if !leftovers::registry_key_exists(key_path) {
+            continue;
+        }
+        if !leftovers::delete_registry_key(key_path) || leftovers::registry_key_exists(key_path) {
+            failures = failures.saturating_add(1);
+        }
+    }
+
+    let _ = std::fs::remove_file(manifest_path);
+    failures
+}
+
 /// Safely remove ONLY a program's direct Uninstall registry key (useful for broken/orphaned entries),
-/// automatically exporting a `.reg` safety backup and recording an audit history entry first.
+/// automatically exporting a `.reg` safety backup, elevating once via UAC if needed for HKLM keys,
+/// and recording an audit history entry upon verified deletion.
 pub fn remove_uninstall_entry_only(store: &AppDataStore, program: &InstalledProgram) -> (bool, String) {
     let reg_path = program.registry_key_path.trim();
     if reg_path.is_empty() || !leftovers::is_direct_uninstall_entry(reg_path) {
@@ -454,11 +527,27 @@ pub fn remove_uninstall_entry_only(store: &AppDataStore, program: &InstalledProg
         &format!("RemovedEntry_{}", program.display_name),
     );
 
-    if !leftovers::delete_registry_key(reg_path) {
+    let mut deleted = leftovers::delete_registry_key(reg_path) && !leftovers::registry_key_exists(reg_path);
+    let mut uac_error: Option<String> = None;
+
+    if !deleted && is_hklm_registry_path(reg_path) && !win32::is_administrator() {
+        match elevated_delete_hklm_uninstall_keys(&[reg_path]) {
+            Ok(()) => {
+                deleted = !leftovers::registry_key_exists(reg_path);
+            }
+            Err(e) => {
+                uac_error = Some(e);
+            }
+        }
+    }
+
+    if !deleted {
+        let reason = uac_error
+            .unwrap_or_else(|| "Administrator rights may be required.".into());
         return (
             false,
             format!(
-                "Could not remove Uninstall entry '{}' (Administrator rights may be required). {}",
+                "Could not remove Uninstall entry '{}' ({reason}) {}",
                 program.display_name,
                 if backed_up { backup_msg } else { String::new() }
             )
@@ -467,20 +556,7 @@ pub fn remove_uninstall_entry_only(store: &AppDataStore, program: &InstalledProg
         );
     }
 
-    store.append_history(UninstallHistoryEntry {
-        id: short_id(),
-        timestamp_utc: Utc::now(),
-        program_name: program.display_name.clone(),
-        publisher: program.publisher.clone(),
-        action_type: "RemoveRegistryEntry".into(),
-        leftovers_removed: 1,
-        bytes_freed: 0,
-        notes: if backed_up {
-            format!("Removed Uninstall registry entry ({reg_path}); .reg backup saved.")
-        } else {
-            format!("Removed Uninstall registry entry ({reg_path}).")
-        },
-    });
+    record_removed_entry_history(store, program, reg_path, backed_up);
 
     (
         true,
@@ -496,7 +572,8 @@ pub fn remove_uninstall_entry_only(store: &AppDataStore, program: &InstalledProg
     )
 }
 
-/// Batch-remove all broken/orphaned Uninstall entries in `programs` (each backed up to `.reg` first).
+/// Batch-remove all broken/orphaned Uninstall entries in `programs` (each backed up to `.reg` first),
+/// using a single UAC elevation helper for any HKLM keys when running as a Standard User.
 pub fn remove_broken_entries_batch(
     store: &AppDataStore,
     programs: &[InstalledProgram],
@@ -508,17 +585,57 @@ pub fn remove_broken_entries_batch(
 
     let mut removed = 0usize;
     let mut failed = 0usize;
+    let mut pending_hklm: Vec<(&InstalledProgram, bool)> = Vec::new();
+
     for prog in broken {
-        let (ok, _) = remove_uninstall_entry_only(store, prog);
-        if ok {
+        let reg_path = prog.registry_key_path.trim();
+        if reg_path.is_empty() || !leftovers::is_direct_uninstall_entry(reg_path) {
+            failed += 1;
+            continue;
+        }
+
+        let (backed_up, _, _) = system_tools::export_registry_backup(
+            store,
+            reg_path,
+            &format!("RemovedEntry_{}", prog.display_name),
+        );
+
+        let deleted = leftovers::delete_registry_key(reg_path) && !leftovers::registry_key_exists(reg_path);
+        if deleted {
+            record_removed_entry_history(store, prog, reg_path, backed_up);
             removed += 1;
+        } else if is_hklm_registry_path(reg_path) && !win32::is_administrator() {
+            pending_hklm.push((prog, backed_up));
         } else {
             failed += 1;
         }
     }
 
+    let mut uac_error: Option<String> = None;
+    if !pending_hklm.is_empty() {
+        let keys: Vec<&str> = pending_hklm
+            .iter()
+            .map(|(p, _)| p.registry_key_path.trim())
+            .collect();
+        if let Err(e) = elevated_delete_hklm_uninstall_keys(&keys) {
+            uac_error = Some(e);
+        }
+
+        for (prog, backed_up) in pending_hklm {
+            let reg_path = prog.registry_key_path.trim();
+            if !leftovers::registry_key_exists(reg_path) {
+                record_removed_entry_history(store, prog, reg_path, backed_up);
+                removed += 1;
+            } else {
+                failed += 1;
+            }
+        }
+    }
+
     let summary = if failed == 0 {
         format!("Removed {removed} broken Uninstall entry(ies) (safety .reg backups saved).")
+    } else if let Some(err) = uac_error {
+        format!("Removed {removed} broken Uninstall entry(ies), {failed} failed ({err}).")
     } else {
         format!(
             "Removed {removed} broken Uninstall entry(ies), {failed} failed (Administrator elevation may be required for HKLM keys)."

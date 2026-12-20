@@ -141,6 +141,11 @@ pub enum BgEvent {
     Progress(String, f32),
     OperationDone(String, OperationResult),
     SimpleToast(String),
+    BrokenEntriesCleaned {
+        removed: usize,
+        failed: usize,
+        message: String,
+    },
     BatchUninstallDone {
         summary: String,
         leftovers: Vec<LeftoverItem>,
@@ -224,6 +229,7 @@ pub struct GhostApp {
     pub tab: ActiveTab,
     pub busy: bool,
     pub status_text: String,
+    pub alert_banner: Option<(String, bool)>,
     pub progress_pct: Option<f32>,
     pub win11_chrome_applied: bool,
     pub brand_icon_tex: Option<TextureHandle>,
@@ -387,6 +393,7 @@ impl GhostApp {
             tab: ActiveTab::Programs,
             busy: false,
             status_text: tr.status_ready().into(),
+            alert_banner: None,
             progress_pct: None,
             win11_chrome_applied: false,
             brand_icon_tex: None,
@@ -1104,6 +1111,20 @@ impl GhostApp {
                     self.backups = self.store.load_backups();
                     self.history = self.store.load_history();
                 }
+                BgEvent::BrokenEntriesCleaned {
+                    removed,
+                    failed,
+                    message,
+                } => {
+                    self.busy = false;
+                    self.status_text = message.clone();
+                    self.alert_banner = Some((message, failed > 0));
+                    self.backups = self.store.load_backups();
+                    self.history = self.store.load_history();
+                    if removed > 0 {
+                        self.spawn_load_programs();
+                    }
+                }
                 BgEvent::BatchUninstallDone {
                     summary,
                     leftovers: found,
@@ -1376,22 +1397,34 @@ impl GhostApp {
                 });
             }
             ConfirmAction::RemoveBrokenEntry { program } => {
-                let (ok, msg) = programs::remove_uninstall_entry_only(&self.store, &program);
-                self.status_text = msg;
-                self.backups = self.store.load_backups();
-                self.history = self.store.load_history();
-                if ok {
-                    self.spawn_load_programs();
-                }
+                self.busy = true;
+                self.alert_banner = None;
+                self.status_text = tr.status_removing_broken(1);
+                let tx = self.tx.clone();
+                let store = self.store.clone();
+                std::thread::spawn(move || {
+                    let (ok, msg) = programs::remove_uninstall_entry_only(&store, &program);
+                    let _ = tx.send(BgEvent::BrokenEntriesCleaned {
+                        removed: usize::from(ok),
+                        failed: usize::from(!ok),
+                        message: msg,
+                    });
+                });
             }
             ConfirmAction::CleanAllBrokenEntries { programs } => {
-                let (removed, _failed, msg) = programs::remove_broken_entries_batch(&self.store, &programs);
-                self.status_text = msg;
-                self.backups = self.store.load_backups();
-                self.history = self.store.load_history();
-                if removed > 0 {
-                    self.spawn_load_programs();
-                }
+                self.busy = true;
+                self.alert_banner = None;
+                self.status_text = tr.status_removing_broken(programs.len());
+                let tx = self.tx.clone();
+                let store = self.store.clone();
+                std::thread::spawn(move || {
+                    let (removed, failed, msg) = programs::remove_broken_entries_batch(&store, &programs);
+                    let _ = tx.send(BgEvent::BrokenEntriesCleaned {
+                        removed,
+                        failed,
+                        message: msg,
+                    });
+                });
             }
             ConfirmAction::RemoveWinApp { app, delete_data } => {
                 self.busy = true;
@@ -1865,19 +1898,55 @@ impl eframe::App for GhostApp {
         // Main Workspace Canvas
         egui::CentralPanel::default()
             .frame(Frame::new().fill(palette::BG_VOID).inner_margin(Margin::same(16)))
-            .show(ctx, |ui| match self.tab {
-                ActiveTab::Programs => views::programs_view::show(self, ui),
-                ActiveTab::WinApps => views::apps_ext_view::show_winapps(self, ui),
-                ActiveTab::Extensions => views::apps_ext_view::show_extensions(self, ui),
-                ActiveTab::Traced => views::tracer_autorun_view::show_traced(self, ui),
-                ActiveTab::Autorun => views::tracer_autorun_view::show_autorun(self, ui),
-                ActiveTab::Junk => views::cleaners_view::show_junk(self, ui),
-                ActiveTab::Tracks => views::cleaners_view::show_tracks(self, ui),
-                ActiveTab::Evidence => views::privacy_shred_view::show_evidence(self, ui),
-                ActiveTab::Shredder => views::privacy_shred_view::show_shredder(self, ui),
-                ActiveTab::Tools => views::tools_backup_settings_view::show_tools(self, ui),
-                ActiveTab::Backups => views::tools_backup_settings_view::show_backups(self, ui),
-                ActiveTab::Settings => views::tools_backup_settings_view::show_settings(self, ui),
+            .show(ctx, |ui| {
+                if let Some((msg, is_error)) = self.alert_banner.clone() {
+                    let mut dismiss = false;
+                    let accent = if is_error { palette::DANGER } else { palette::SUCCESS };
+                    let fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26);
+                    let stroke = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140);
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0, stroke))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            theme::aligned_row(ui, 26.0, |ui| {
+                                icons::paint_icon(
+                                    ui,
+                                    if is_error { IconKind::Warning } else { IconKind::Check },
+                                    15.0,
+                                    accent,
+                                );
+                                ui.add(
+                                    egui::Label::new(RichText::new(&msg).size(12.5).color(Color32::WHITE)).truncate(),
+                                )
+                                .on_hover_text(&msg);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::small_icon_button(ui, IconKind::Close, palette::TEXT_SECONDARY).clicked() {
+                                        dismiss = true;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(8.0);
+                    if dismiss {
+                        self.alert_banner = None;
+                    }
+                }
+                match self.tab {
+                    ActiveTab::Programs => views::programs_view::show(self, ui),
+                    ActiveTab::WinApps => views::apps_ext_view::show_winapps(self, ui),
+                    ActiveTab::Extensions => views::apps_ext_view::show_extensions(self, ui),
+                    ActiveTab::Traced => views::tracer_autorun_view::show_traced(self, ui),
+                    ActiveTab::Autorun => views::tracer_autorun_view::show_autorun(self, ui),
+                    ActiveTab::Junk => views::cleaners_view::show_junk(self, ui),
+                    ActiveTab::Tracks => views::cleaners_view::show_tracks(self, ui),
+                    ActiveTab::Evidence => views::privacy_shred_view::show_evidence(self, ui),
+                    ActiveTab::Shredder => views::privacy_shred_view::show_shredder(self, ui),
+                    ActiveTab::Tools => views::tools_backup_settings_view::show_tools(self, ui),
+                    ActiveTab::Backups => views::tools_backup_settings_view::show_backups(self, ui),
+                    ActiveTab::Settings => views::tools_backup_settings_view::show_settings(self, ui),
+                }
             });
 
         // Revo-style 3-Step Uninstall Wizard (with Win11 Fluent motion)
@@ -2583,16 +2652,26 @@ impl GhostApp {
                 tr.confirm_batch_body(programs.len()),
                 true,
             ),
-            ConfirmAction::RemoveBrokenEntry { program } => (
-                tr.confirm_remove_broken_title(),
-                tr.confirm_remove_broken_body(&program.display_name),
-                true,
-            ),
-            ConfirmAction::CleanAllBrokenEntries { programs } => (
-                tr.confirm_clean_all_broken_title(),
-                tr.confirm_clean_all_broken_body(programs.len()),
-                true,
-            ),
+            ConfirmAction::RemoveBrokenEntry { program } => {
+                let needs_uac = !self.is_admin
+                    && program.registry_key_path.to_ascii_uppercase().starts_with("HKLM\\");
+                (
+                    tr.confirm_remove_broken_title(),
+                    tr.confirm_remove_broken_body(&program.display_name, needs_uac),
+                    true,
+                )
+            }
+            ConfirmAction::CleanAllBrokenEntries { programs } => {
+                let needs_uac = !self.is_admin
+                    && programs
+                        .iter()
+                        .any(|p| p.registry_key_path.to_ascii_uppercase().starts_with("HKLM\\"));
+                (
+                    tr.confirm_clean_all_broken_title(),
+                    tr.confirm_clean_all_broken_body(programs.len(), needs_uac),
+                    true,
+                )
+            }
             ConfirmAction::RemoveWinApp { app, .. } => (
                 tr.confirm_winapp_title(),
                 tr.confirm_winapp_body(&app.name, &app.package_full_name),

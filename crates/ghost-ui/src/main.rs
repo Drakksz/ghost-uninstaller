@@ -15,6 +15,15 @@ pub const GHOST_ICON_RGBA: &[u8] = include_bytes!("../assets/ghost_icon_64.rgba"
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    // Headless elevated helper mode for deleting direct HKLM Uninstall keys on demand via UAC
+    if args.first().is_some_and(|a| a == "--elevated-delete-uninstall-keys") {
+        let code = args
+            .get(1)
+            .map(|p| ghost_core::programs::run_elevated_uninstall_key_delete_manifest(std::path::Path::new(p)))
+            .unwrap_or(1);
+        std::process::exit(code as i32);
+    }
+
     let icon = Arc::new(egui::IconData {
         rgba: GHOST_ICON_RGBA.to_vec(),
         width: 64,

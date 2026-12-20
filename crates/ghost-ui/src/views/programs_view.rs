@@ -241,25 +241,27 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                             .size(12.5),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::danger_icon_button(
-                            ui,
-                            IconKind::Uninstall,
-                            &tr.btn_clean_all_broken(broken_count),
-                        )
-                        .clicked()
-                        {
-                            let broken_progs: Vec<_> = app
-                                .programs
-                                .iter()
-                                .filter(|p| p.is_broken_entry && !app.is_program_hidden(&p.display_name))
-                                .cloned()
-                                .collect();
-                            if !broken_progs.is_empty() {
-                                app.confirm_dialog = Some(ConfirmAction::CleanAllBrokenEntries {
-                                    programs: broken_progs,
-                                });
+                        ui.add_enabled_ui(!app.busy, |ui| {
+                            if theme::danger_icon_button(
+                                ui,
+                                IconKind::Uninstall,
+                                &tr.btn_clean_all_broken(broken_count),
+                            )
+                            .clicked()
+                            {
+                                let broken_progs: Vec<_> = app
+                                    .programs
+                                    .iter()
+                                    .filter(|p| p.is_broken_entry && !app.is_program_hidden(&p.display_name))
+                                    .cloned()
+                                    .collect();
+                                if !broken_progs.is_empty() {
+                                    app.confirm_dialog = Some(ConfirmAction::CleanAllBrokenEntries {
+                                        programs: broken_progs,
+                                    });
+                                }
                             }
-                        }
+                        });
                         if theme::secondary_button(ui, tr.btn_view_broken()).clicked() {
                             app.program_category = "Broken Entries".into();
                         }
@@ -428,9 +430,10 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
     }
 
     let mods = ui.ctx().input(|i| i.modifiers);
+    let busy = app.busy;
     let inspector_h = if app.selected_program_idx.is_some() { 66.0 } else { 0.0 };
-    let grid_scroll_h = (ui.available_height() - inspector_h - 24.0).max(150.0);
-    let table_body_h = (ui.available_height() - inspector_h - 50.0).max(140.0);
+    let grid_scroll_h = (ui.available_height() - inspector_h - 24.0).max(110.0);
+    let table_body_h = (ui.available_height() - inspector_h - 50.0).max(110.0);
 
     if app.program_grid_mode {
         // Large Icon Grid Mode (Revo-style Icons view with multi-select checkboxes)
@@ -566,6 +569,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                                     &custom_groups,
                                     is_hidden,
                                     checked_count,
+                                    busy,
                                     &mut ctx_action,
                                 );
                             });
@@ -734,6 +738,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
                                 &custom_groups,
                                 is_hidden,
                                 checked_count,
+                                busy,
                                 &mut ctx_action,
                             );
                         });
@@ -928,6 +933,7 @@ fn show_program_context_menu(
     custom_groups: &[String],
     is_hidden: bool,
     checked_count: usize,
+    busy: bool,
     action: &mut Option<ProgramCtxAction>,
 ) {
     if checked_count >= 2 {
@@ -960,9 +966,13 @@ fn show_program_context_menu(
         *action = Some(ProgramCtxAction::ScanLeftovers(idx));
         ui.close_menu();
     }
-    if prog.is_broken_entry && ui.button(tr.ctx_remove_broken_entry()).clicked() {
-        *action = Some(ProgramCtxAction::RemoveBroken(idx));
-        ui.close_menu();
+    if prog.is_broken_entry {
+        ui.add_enabled_ui(!busy, |ui| {
+            if ui.button(tr.ctx_remove_broken_entry()).clicked() {
+                *action = Some(ProgramCtxAction::RemoveBroken(idx));
+                ui.close_menu();
+            }
+        });
     }
     ui.separator();
     if ui.button(tr.ctx_properties()).clicked() {
