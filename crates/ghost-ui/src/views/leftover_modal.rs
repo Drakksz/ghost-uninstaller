@@ -271,6 +271,8 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                             .auto_shrink([false, false])
                             .striped(true)
                             .resizable(false)
+                            // Override egui_extras' 200px default so compact/error-banner layouts never overflow.
+                            .min_scrolled_height(0.0)
                             // Subtract header height (24px) + cushion so header + body stay strictly inside `table_h`.
                             .max_scroll_height((table_h - 32.0).max(72.0))
                             .cell_layout(Layout::left_to_right(Align::Center))

@@ -74,6 +74,7 @@ ghost-uninstaller/
    - Evidence Remover must keep at least a 256 MB free-space reserve and always clean temporary wipe files on completion or cancel.
 5. **Isolated Testing Only**:
    - Automated tests must run in `tempfile::TempDir` sandboxes and never modify real installed programs, user files, or host registry entries.
+   - **NEVER automate live OS mouse clicks or keyboard input against the running uninstaller binary on the developer's host machine.** Validate GUI layout, modal centering, scrim hit-testing, and popup layering strictly via headless in-memory `egui::Context` tests (`cargo test -p ghost-ui`) with synthetic dummy data, or inside an isolated disposable test VM.
 
 ---
 

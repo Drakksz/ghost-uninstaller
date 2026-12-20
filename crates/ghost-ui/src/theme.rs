@@ -1255,6 +1255,8 @@ pub fn show_modal_dialog<R>(
 
         if !sizing_pass {
             let final_card_rect = Rect::from_min_size(card_rect.min, vec2(modal_w, measured_h));
+            #[cfg(test)]
+            ctx.data_mut(|d| d.insert_temp(area_id.with("final_card_rect"), final_card_rect));
             let card_cr = CornerRadius::same(12);
             let header_cr = CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 };
             let stroke_col = cfg
@@ -1324,4 +1326,10 @@ pub fn show_modal_dialog<R>(
     });
 
     resp.inner
+}
+
+#[cfg(test)]
+pub fn modal_final_card_rect(ctx: &egui::Context, id_salt: &str) -> Option<Rect> {
+    let key = egui::Id::new(id_salt).with("final_card_rect");
+    ctx.data(|d| d.get_temp::<Rect>(key))
 }

@@ -521,6 +521,136 @@ impl GhostApp {
         app
     }
 
+    /// Fully isolated constructor for headless `egui::Context` tests:
+    /// spawns NO background threads, performs NO network requests, and reads NO host registry/files.
+    #[cfg(test)]
+    pub fn new_for_headless_test(store_dir: PathBuf) -> Self {
+        let store = AppDataStore::new(Some(store_dir));
+        let settings = AppSettings::default();
+        let tr = Tr::new(settings.language);
+        let (tx, rx) = mpsc::channel();
+        let junk_patterns_input = settings.custom_junk_patterns.join(", ");
+
+        Self {
+            show_system_comp: settings.show_system_components,
+            show_updates: settings.show_system_updates,
+            store,
+            settings,
+            is_admin: false,
+            tab: ActiveTab::Programs,
+            busy: false,
+            status_text: tr.status_ready().into(),
+            alert_banner: None,
+            progress_pct: None,
+            win11_chrome_applied: true,
+            brand_icon_tex: None,
+            workspace_rect: Rect::NOTHING,
+            tx,
+            rx,
+            programs: Vec::new(),
+            program_icons: HashMap::new(),
+            program_search: String::new(),
+            program_category: "All Categories".into(),
+            program_size_filter: SizeFilter::Any,
+            program_arch_filter: "All Arch".into(),
+            program_sort_col: ProgramSortColumn::Name,
+            program_sort_asc: true,
+            program_grid_mode: false,
+            selected_program_idx: None,
+            program_last_click_vis: None,
+            forced_panel_open: false,
+            forced_name: String::new(),
+            forced_path: String::new(),
+            win_apps: Vec::new(),
+            win_apps_loaded: false,
+            win_app_search: String::new(),
+            win_app_frameworks: false,
+            win_app_non_removable: false,
+            win_app_delete_data: true,
+            selected_winapp_idx: None,
+            extensions: Vec::new(),
+            extensions_loaded: false,
+            ext_search: String::new(),
+            selected_ext_idx: None,
+            traces: Vec::new(),
+            selected_trace_idx: None,
+            active_trace: None,
+            manual_trace_name: String::new(),
+            autoruns: Vec::new(),
+            autoruns_loaded: false,
+            autorun_search: String::new(),
+            selected_autorun_idx: None,
+            autorun_sub_tab: AutorunSubTab::Startup,
+            scheduled_tasks: Vec::new(),
+            scheduled_tasks_loaded: false,
+            task_search: String::new(),
+            selected_task_idx: None,
+            add_autorun_open: false,
+            add_autorun_opened_at: 0.0,
+            add_autorun_name: String::new(),
+            add_autorun_exe: String::new(),
+            add_autorun_args: String::new(),
+            add_autorun_all_users: false,
+            junk_items: Vec::new(),
+            junk_categories: Vec::new(),
+            junk_category_filter: None,
+            junk_loaded: false,
+            junk_permanent_delete: true,
+            junk_empty_recycle_bin: false,
+            junk_patterns_input,
+            track_items: Vec::new(),
+            tracks_category_filter: None,
+            tracks_close_browsers: false,
+            groups_modal_open: false,
+            groups_modal_opened_at: 0.0,
+            new_group_input: String::new(),
+            drives: Vec::new(),
+            selected_drive_idx: 0,
+            evidence_max_mb: "256".into(),
+            evidence_use_random: false,
+            evidence_running: false,
+            evidence_status: tr.evidence_idle().into(),
+            evidence_progress: 0.0,
+            evidence_cancel: Arc::new(AtomicBool::new(false)),
+            shred_queue: Vec::new(),
+            shred_algo: ShredAlgorithm::DoD3Pass,
+            shred_running: false,
+            shred_cancel: Arc::new(AtomicBool::new(false)),
+            windows_tools: Vec::new(),
+            tools_category_filter: "All".into(),
+            backups: Vec::new(),
+            history: Vec::new(),
+            selected_backup_idx: None,
+            uninstall_wizard: None,
+            leftover_modal: LeftoverModalState::default(),
+            leftover_scan_seq: 0,
+            leftover_delete_seq: 0,
+            properties_program: None,
+            properties_opened_at: 0.0,
+            properties_note_buf: String::new(),
+            exclusions_reg_input: String::new(),
+            hunter: HunterState::default(),
+            confirm_dialog: None,
+            confirm_opened_at: 0.0,
+            confirm_was_open: false,
+            confirm_last_disc: None,
+            update_checking: false,
+            update_downloading: false,
+            update_download_pct: 0.0,
+            update_status_text: tr.updates_up_to_date(updater::CURRENT_VERSION),
+            available_update: None,
+            update_modal_open: false,
+            update_modal_opened_at: 0.0,
+            startup_args_handled: true,
+            startup_args: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_headless(&mut self, ctx: &egui::Context) {
+        self.render_frame(ctx);
+    }
+
     pub fn spawn_check_updates(&mut self, silent: bool) {
         if self.update_checking || self.update_downloading {
             return;
@@ -1865,6 +1995,12 @@ impl GhostApp {
 
 impl eframe::App for GhostApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_frame(ctx);
+    }
+}
+
+impl GhostApp {
+    fn render_frame(&mut self, ctx: &egui::Context) {
         if !self.win11_chrome_applied {
             self.win11_chrome_applied = win32::apply_win11_chrome_by_title(crate::WINDOW_TITLE);
         }
@@ -2373,14 +2509,16 @@ impl GhostApp {
 
                 ui.add_space(8.0);
 
-                // Metadata grid
+                // Metadata grid (compact read-only row height so modal fits comfortably at 1040x660)
                 theme::card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().interact_size.y = 18.0;
                     egui::Grid::new("props_meta_grid")
                         .num_columns(2)
-                        .spacing([12.0, 6.0])
+                        .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            let val_w = (inner_w - 175.0).max(240.0);
+                            // Account for card_frame margins (22px) + widest PT-BR label (~165px) + gap (12px)
+                            let val_w = (inner_w - 205.0).max(240.0);
                             let rows: [(&str, &str); 9] = [
                                 (tr.props_field_publisher(), if prog.publisher.is_empty() { "—" } else { &prog.publisher }),
                                 (tr.props_field_version(), if prog.version.is_empty() { "—" } else { &prog.version }),
@@ -2416,17 +2554,19 @@ impl GhostApp {
                     ui.label(RichText::new(tr.props_field_notes()).strong().size(12.0).color(palette::ACCENT_WINE_SOFT));
                     ui.add_space(4.0);
                     theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
-                        let edit_w = (ui.available_width() - 108.0).max(200.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.properties_note_buf)
-                                .hint_text(tr.props_notes_hint())
-                                .desired_width(edit_w)
-                                .min_size(vec2(edit_w, theme::CONTROL_HEIGHT))
-                                .vertical_align(Align::Center),
-                        );
-                        if theme::violet_icon_button(ui, IconKind::Check, tr.props_btn_save_note()).clicked() {
-                            save_note = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::violet_icon_button(ui, IconKind::Check, tr.props_btn_save_note()).clicked() {
+                                save_note = true;
+                            }
+                            let edit_w = ui.available_width().max(180.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.properties_note_buf)
+                                    .hint_text(tr.props_notes_hint())
+                                    .desired_width(edit_w)
+                                    .min_size(vec2(edit_w, theme::CONTROL_HEIGHT))
+                                    .vertical_align(Align::Center),
+                            );
+                        });
                     });
                 });
 

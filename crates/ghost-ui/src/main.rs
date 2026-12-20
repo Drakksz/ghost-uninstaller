@@ -3,6 +3,8 @@
 mod app;
 mod i18n;
 mod icons;
+#[cfg(test)]
+mod modal_tests;
 mod theme;
 mod views;
 
