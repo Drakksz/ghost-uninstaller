@@ -15,7 +15,8 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
 
     let tr = app.tr();
     let eased = theme::modal_motion_progress(ctx, wizard.opened_at);
-    let y_offset = theme::modal_glide_offset(eased);
+    let overlay_eased = app.confirm_overlay_eased(ctx);
+    let backdrop_alpha = theme::modal_backdrop_alpha(eased, overlay_eased);
     let screen = ctx.screen_rect();
     let modal_w = (screen.width() - 100.0).clamp(480.0, 550.0);
     let title = tr.wizard_title(&wizard.program.display_name);
@@ -23,8 +24,7 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
     let icon_tex = app.program_icons.get(&prog_key).and_then(|o| o.as_ref()).cloned();
     let is_admin = app.is_admin;
     let live_status = app.status_text.clone();
-
-    theme::paint_modal_scrim(ctx, "ghost_wizard_scrim", egui::Order::Middle, eased);
+    let confirm_open = app.confirm_dialog.is_some();
 
     let mut action_cancel = false;
     let mut action_continue = false;
@@ -32,29 +32,26 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
     let mut action_start_scan = false;
     let mut action_finish = false;
 
-    let mut open = true;
-    egui::Window::new(title)
-        .id(egui::Id::new("ghost_uninstall_wizard_modal"))
-        .order(egui::Order::Middle)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .constrain_to(screen.shrink(16.0))
-        .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
-        .min_width(modal_w)
-        .max_width(modal_w)
-        .show(ctx, |ui| {
-            ui.multiply_opacity(0.28 + 0.72 * eased);
-            ui.set_min_width(modal_w - 24.0);
-            ui.set_max_width(modal_w - 24.0);
-
+    let modal_resp = theme::show_modal_dialog(
+        ctx,
+        theme::ModalConfig {
+            id_salt: "ghost_uninstall_wizard_modal",
+            title: &title,
+            order: egui::Order::Middle,
+            width: modal_w,
+            fixed_height: None,
+            eased_t: eased,
+            backdrop_alpha,
+            closable: true,
+            close_enabled: wizard.phase != WizardPhase::RunningUninstaller && !confirm_open,
+            accent_stroke: None,
+        },
+        |ui| {
             let Some(ref mut w) = app.uninstall_wizard else {
                 return;
             };
 
-            // Animated Wine-Red entrance bar
-            theme::paint_modal_accent_bar(ui, eased);
-            ui.add_space(8.0);
+            ui.add_space(2.0);
 
             // 3-Step Revo Stepper Strip
             paint_stepper(ui, w.phase, tr);
@@ -131,9 +128,9 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
 
                     ui.add_space(12.0);
                     theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
-                        if theme::secondary_button(ui, tr.btn_cancel()).clicked() {
-                            action_cancel = true;
-                        }
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = theme::secondary_button(ui, tr.btn_cancel());
+                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::violet_icon_button(ui, IconKind::ForcedScan, tr.wizard_btn_skip_to_scan()).clicked() {
                                 action_skip_to_scan_choice = true;
@@ -216,9 +213,10 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                     });
                 }
             }
-        });
+        },
+    );
 
-    if !open || action_cancel {
+    if modal_resp.close_clicked || action_cancel {
         app.uninstall_wizard = None;
         return;
     }
@@ -319,7 +317,8 @@ fn paint_program_banner(
     tr: crate::i18n::Tr,
 ) {
     let prog = &w.program;
-    let is_pwa = leftovers::is_browser_web_app(
+    let is_pwa = leftovers::is_browser_web_app_for_program(
+        &prog.display_name,
         Some(prog.uninstall_string.as_str()),
         Some(prog.install_location.as_str()),
     );

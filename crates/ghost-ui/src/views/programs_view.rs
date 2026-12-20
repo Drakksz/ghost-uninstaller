@@ -112,8 +112,7 @@ pub fn show(app: &mut GhostApp, ui: &mut Ui) {
             }
 
             if theme::ribbon_tile(ui, IconKind::Sliders, tr.ribbon_manage_groups(), palette::ACCENT_VIOLET_SOFT, false).clicked() {
-                app.groups_modal_open = true;
-                app.groups_modal_opened_at = ui.ctx().input(|i| i.time);
+                app.open_groups_modal(ui.ctx().input(|i| i.time));
             }
 
             if theme::ribbon_tile(ui, IconKind::ExportHtml, tr.ribbon_export_html(), palette::ACCENT_VIOLET_SOFT, false).clicked() {

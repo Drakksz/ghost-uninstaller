@@ -985,8 +985,11 @@ fn paint_top_specular(p: &egui::Painter, rect: Rect, inset_x: f32) {
 }
 
 // -----------------------------------------------------------------------------
-// Windows 11 Fluent Motion Helpers (Smooth Ease-Out Modal Entrance & Scrim)
+// Windows 11 Fluent Motion Helpers & Single-Layer Modal Dialog Engine
 // -----------------------------------------------------------------------------
+
+/// Maximum opacity (0..=255) for a modal's dark obsidian backdrop scrim.
+pub const MODAL_SCRIM_MAX_ALPHA: f32 = 148.0;
 
 /// Compute Windows 11 Fluent cubic ease-out entrance progress in `[0.0, 1.0]` over `210ms`.
 /// Requests smooth repaints only while animating, then settles to zero idle CPU.
@@ -1006,19 +1009,294 @@ pub fn modal_glide_offset(eased_t: f32) -> f32 {
     (1.0 - eased_t) * 22.0
 }
 
-/// Paint an animated dark obsidian backdrop scrim behind an open modal window.
-pub fn paint_modal_scrim(ctx: &egui::Context, id_salt: &str, order: egui::Order, eased_t: f32) {
+/// Compute the backdrop alpha for a modal so stacking a `Foreground` modal over a `Middle` modal
+/// keeps the combined darkness over the main workspace constant (no double-darkening or flash).
+///
+/// Pass `overlay_eased = 0.0` for the topmost modal, or the overlying modal's eased progress
+/// `[0.0, 1.0]` for an underlying modal.
+pub fn modal_backdrop_alpha(base_eased: f32, overlay_eased: f32) -> u8 {
+    let base = base_eased.clamp(0.0, 1.0);
+    let overlay = overlay_eased.clamp(0.0, 1.0);
+    if overlay <= 0.0 {
+        return (MODAL_SCRIM_MAX_ALPHA * base).round() as u8;
+    }
+    let max_a = MODAL_SCRIM_MAX_ALPHA / 255.0;
+    let target = max_a * base;
+    let a_top = max_a * overlay;
+    let denom = (1.0 - a_top).max(0.01);
+    let a_base = ((target - a_top) / denom).clamp(0.0, 1.0);
+    (a_base * 255.0).round() as u8
+}
+
+/// Configuration for [`show_modal_dialog`].
+pub struct ModalConfig<'a> {
+    pub id_salt: &'a str,
+    pub title: &'a str,
+    pub order: egui::Order,
+    pub width: f32,
+    pub fixed_height: Option<f32>,
+    pub eased_t: f32,
+    pub backdrop_alpha: u8,
+    pub closable: bool,
+    pub close_enabled: bool,
+    pub accent_stroke: Option<Color32>,
+}
+
+/// Result returned by [`show_modal_dialog`].
+pub struct ModalDialogResponse<R> {
+    #[allow(dead_code)]
+    pub inner: R,
+    pub close_clicked: bool,
+    #[allow(dead_code)]
+    pub backdrop_clicked: bool,
+}
+
+/// Renders a Win11 Fluent modal dialog whose backdrop scrim and dialog card live inside ONE
+/// `egui::Area` (`LayerId`), modeled directly on `egui 0.31`'s `Modal`.
+///
+/// Putting the backdrop rect and dialog widgets in the same layer guarantees that:
+/// - The scrim can NEVER be raised above or intercept clicks from its own modal window
+///   (even after repeated clicks on the dark area outside the dialog).
+/// - All clicks/drags outside the dialog are swallowed by the full-screen backdrop widget.
+/// - Base modals on `Order::Middle` keep `ComboBox` and `context_menu` popups (`Order::Foreground`)
+///   and tooltips (`Order::Tooltip`) strictly above them.
+/// - Confirmation dialogs on `Order::Foreground` sit strictly above `Order::Middle` base modals
+///   at full brightness while blocking interaction and Tab focus behind them via `set_modal_layer`.
+pub fn show_modal_dialog<R>(
+    ctx: &egui::Context,
+    cfg: ModalConfig<'_>,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> ModalDialogResponse<R> {
+    const TITLE_BAR_H: f32 = 34.0;
+    const BODY_PAD: f32 = 12.0;
+
     let screen = ctx.screen_rect();
-    let alpha = (148.0 * eased_t.clamp(0.0, 1.0)).round() as u8;
-    egui::Area::new(egui::Id::new(id_salt))
-        .order(order)
+    let safe_rect = screen.shrink(16.0);
+    let modal_w = cfg.width.clamp(280.0, safe_rect.width().max(280.0));
+    let max_h = safe_rect.height().max(180.0);
+    let inner_w = (modal_w - BODY_PAD * 2.0).max(200.0);
+    let card_alpha = 0.28 + 0.72 * cfg.eased_t.clamp(0.0, 1.0);
+    let y_offset = modal_glide_offset(cfg.eased_t.clamp(0.0, 1.0));
+
+    let area_id = egui::Id::new(cfg.id_salt);
+    let size_id = area_id.with("measured_card_h");
+    let cached_h = ctx.data(|d| d.get_temp::<f32>(size_id));
+    let sizing_pass = cfg.fixed_height.is_none() && cached_h.is_none();
+    let est_h = cfg
+        .fixed_height
+        .unwrap_or_else(|| cached_h.unwrap_or(240.0))
+        .clamp(120.0, max_h);
+
+    let area = egui::Area::new(area_id)
+        .kind(egui::UiKind::Modal)
+        .order(cfg.order)
         .fixed_pos(screen.min)
+        .default_size(screen.size())
+        .constrain(false)
+        .sense(Sense::hover())
         .interactable(true)
-        .show(ctx, |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(6, 5, 11, alpha));
-        });
+        .movable(false)
+        .fade_in(false);
+
+    let layer_id = area.layer();
+    ctx.memory_mut(|mem| mem.set_modal_layer(layer_id));
+
+    let resp = area.show(ctx, |ui| {
+        // 1. Backmost full-screen backdrop widget + painted scrim (always index 0 in this layer).
+        let backdrop_resp = ui.interact(
+            screen,
+            area_id.with("backdrop"),
+            Sense::click_and_drag(),
+        );
+        if cfg.backdrop_alpha > 0 {
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(6, 5, 11, cfg.backdrop_alpha),
+            );
+        }
+
+        // Compute centered dialog rect clamped strictly inside the viewport safe margin.
+        let ideal_top = screen.center().y - est_h * 0.5 + y_offset;
+        let max_top = (safe_rect.bottom() - est_h).max(safe_rect.top());
+        let card_top = ideal_top.clamp(safe_rect.top(), max_top);
+        let card_left = (screen.center().x - modal_w * 0.5)
+            .clamp(safe_rect.left(), (safe_rect.right() - modal_w).max(safe_rect.left()));
+        let card_rect = Rect::from_min_size(pos2(card_left, card_top), vec2(modal_w, est_h));
+
+        // Reserve painter slots BEFORE creating inner widgets so shadow, card fill, and header
+        // paint strictly behind all dialog controls and strictly above the backdrop.
+        let card_bg_idx = ui.painter().add(Shape::Noop);
+
+        // 2. Card-level blocker created AFTER backdrop and BEFORE content widgets so clicks on
+        // empty dialog padding are swallowed by the card and never hit the backdrop.
+        ui.interact(card_rect, area_id.with("panel_block"), Sense::click_and_drag());
+
+        let mut close_clicked = false;
+        let mut card_builder = UiBuilder::new()
+            .id_salt("card")
+            .max_rect(card_rect)
+            .layout(Layout::top_down(Align::LEFT));
+        if sizing_pass {
+            card_builder = card_builder.sizing_pass().invisible();
+        }
+        let mut card_ui = ui.new_child(card_builder);
+        card_ui.set_clip_rect(safe_rect);
+        card_ui.multiply_opacity(card_alpha);
+
+        // Titlebar row (Win11 Fluent wine-obsidian header)
+        let title_rect = Rect::from_min_size(card_rect.min, vec2(modal_w, TITLE_BAR_H));
+        let close_reserve = if cfg.closable { 34.0 } else { 12.0 };
+        let title_clip = Rect::from_min_max(
+            pos2(title_rect.left() + 14.0, title_rect.top()),
+            pos2((title_rect.right() - close_reserve).max(title_rect.left() + 40.0), title_rect.bottom()),
+        );
+        card_ui.painter().with_clip_rect(title_clip).text(
+            pos2(title_rect.left() + 14.0, title_rect.center().y),
+            Align2::LEFT_CENTER,
+            cfg.title,
+            FontId::proportional(14.5),
+            Color32::WHITE,
+        );
+
+        if cfg.closable {
+            let btn_rect = Rect::from_center_size(
+                pos2(title_rect.right() - 18.0, title_rect.center().y),
+                vec2(24.0, 24.0),
+            );
+            let close_resp = card_ui.interact(
+                btn_rect,
+                area_id.with("close_btn"),
+                if cfg.close_enabled { Sense::click() } else { Sense::hover() },
+            );
+            let close_resp = if cfg.close_enabled {
+                close_resp.on_hover_cursor(CursorIcon::PointingHand)
+            } else {
+                close_resp
+            };
+            let hovered = cfg.close_enabled && close_resp.hovered();
+            if !sizing_pass && card_ui.is_rect_visible(btn_rect) {
+                if hovered {
+                    card_ui.painter().rect_filled(
+                        btn_rect,
+                        CornerRadius::same(6),
+                        palette::ACCENT_WINE,
+                    );
+                }
+                let x_col = if !cfg.close_enabled {
+                    palette::TEXT_MUTED
+                } else if hovered {
+                    Color32::WHITE
+                } else {
+                    palette::TEXT_SECONDARY
+                };
+                icons::paint_icon_in_rect(
+                    card_ui.painter(),
+                    btn_rect.shrink(6.0),
+                    IconKind::Close,
+                    x_col,
+                );
+            }
+            if cfg.close_enabled && close_resp.clicked() {
+                close_clicked = true;
+            }
+        }
+
+        // Body UI positioned strictly below titlebar with uniform padding.
+        let max_body_h = (max_h - TITLE_BAR_H - BODY_PAD * 2.0).max(80.0);
+        let body_h = match cfg.fixed_height {
+            Some(fh) => (fh.min(max_h) - TITLE_BAR_H - BODY_PAD * 2.0).max(80.0),
+            None => max_body_h,
+        };
+        let body_rect = Rect::from_min_size(
+            pos2(card_rect.left() + BODY_PAD, title_rect.bottom() + BODY_PAD),
+            vec2(inner_w, body_h),
+        );
+        let mut body_ui = card_ui.new_child(
+            UiBuilder::new()
+                .id_salt("body")
+                .max_rect(body_rect)
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        body_ui.set_min_width(inner_w);
+        body_ui.set_max_width(inner_w);
+        if cfg.fixed_height.is_some() {
+            body_ui.set_min_height(body_h);
+        }
+
+        paint_modal_accent_bar(&mut body_ui, cfg.eased_t);
+        body_ui.add_space(6.0);
+        let inner = add_contents(&mut body_ui);
+
+        let used_body_h = body_ui.min_rect().height().max(body_ui.cursor().top() - body_rect.top());
+        let measured_h = cfg
+            .fixed_height
+            .map(|fh| fh.min(max_h))
+            .unwrap_or_else(|| (TITLE_BAR_H + BODY_PAD * 2.0 + used_body_h).clamp(120.0, max_h));
+
+        if cfg.fixed_height.is_none() {
+            let needs_update = cached_h.is_none_or(|prev| (prev - measured_h).abs() > 0.5);
+            if needs_update {
+                ctx.data_mut(|d| d.insert_temp(size_id, measured_h));
+                ctx.request_repaint();
+            }
+        }
+
+        if !sizing_pass {
+            let final_card_rect = Rect::from_min_size(card_rect.min, vec2(modal_w, measured_h));
+            let card_cr = CornerRadius::same(12);
+            let header_cr = CornerRadius { nw: 11, ne: 11, sw: 0, se: 0 };
+            let stroke_col = cfg
+                .accent_stroke
+                .unwrap_or_else(|| Color32::from_rgb(92, 34, 60))
+                .gamma_multiply(card_alpha);
+
+            let mut shadow = ctx.style().visuals.window_shadow;
+            shadow.color = shadow.color.gamma_multiply(card_alpha);
+            let header_rect = Rect::from_min_size(
+                pos2(final_card_rect.left() + 1.0, final_card_rect.top() + 1.0),
+                vec2((final_card_rect.width() - 2.0).max(1.0), TITLE_BAR_H - 1.0),
+            );
+
+            ui.painter().set(
+                card_bg_idx,
+                Shape::Vec(vec![
+                    Shape::from(shadow.as_shape(final_card_rect, card_cr)),
+                    Shape::rect_filled(
+                        final_card_rect,
+                        card_cr,
+                        palette::BG_SURFACE.gamma_multiply(card_alpha),
+                    ),
+                    Shape::rect_filled(
+                        header_rect,
+                        header_cr,
+                        palette::BG_SELECTED.gamma_multiply(card_alpha),
+                    ),
+                    Shape::line_segment(
+                        [
+                            pos2(final_card_rect.left() + 1.0, title_rect.bottom()),
+                            pos2(final_card_rect.right() - 1.0, title_rect.bottom()),
+                        ],
+                        Stroke::new(1.0, stroke_col),
+                    ),
+                    Shape::rect_stroke(
+                        final_card_rect,
+                        card_cr,
+                        Stroke::new(1.0, stroke_col),
+                        StrokeKind::Inside,
+                    ),
+                ]),
+            );
+        }
+
+        ModalDialogResponse {
+            inner,
+            close_clicked,
+            backdrop_clicked: backdrop_resp.clicked(),
+        }
+    });
+
+    resp.inner
 }
 
 /// Paint an animated Wine-Red Fluent accent reveal bar across the top edge of a modal.

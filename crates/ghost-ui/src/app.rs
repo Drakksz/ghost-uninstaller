@@ -132,7 +132,10 @@ pub enum BgEvent {
     ScheduledTasksLoaded(Vec<ScheduledTaskEntry>),
     JunkLoaded(JunkScanReport),
     TracksScanned(Vec<TrackCleanerItem>),
-    LeftoversLoaded(Vec<LeftoverItem>),
+    LeftoversLoaded {
+        scan_id: u64,
+        items: Vec<LeftoverItem>,
+    },
     UninstallerFinished {
         program: Box<InstalledProgram>,
         message: String,
@@ -140,6 +143,11 @@ pub enum BgEvent {
     TraceFinished(Result<TraceLog, String>),
     Progress(String, f32),
     OperationDone(String, OperationResult),
+    LeftoversDeleted {
+        delete_id: u64,
+        result: OperationResult,
+        remaining: Vec<LeftoverItem>,
+    },
     SimpleToast(String),
     BrokenEntriesCleaned {
         removed: usize,
@@ -189,6 +197,8 @@ pub struct LeftoverModalState {
     pub send_to_recycle_bin: bool,
     pub preloaded_trace: bool,
     pub scanning: bool,
+    pub deleting: bool,
+    pub error_banner: Option<String>,
     pub items: Vec<LeftoverItem>,
     pub filter_text: String,
     pub kind_tab: LeftoverFilterTab,
@@ -208,6 +218,8 @@ impl Default for LeftoverModalState {
             send_to_recycle_bin: true,
             preloaded_trace: false,
             scanning: false,
+            deleting: false,
+            error_banner: None,
             items: Vec::new(),
             filter_text: String::new(),
             kind_tab: LeftoverFilterTab::All,
@@ -328,6 +340,8 @@ pub struct GhostApp {
 
     pub uninstall_wizard: Option<UninstallWizardState>,
     pub leftover_modal: LeftoverModalState,
+    pub leftover_scan_seq: u64,
+    pub leftover_delete_seq: u64,
     pub properties_program: Option<InstalledProgram>,
     pub properties_opened_at: f64,
     pub properties_note_buf: String,
@@ -336,6 +350,7 @@ pub struct GhostApp {
     pub confirm_dialog: Option<ConfirmAction>,
     pub confirm_opened_at: f64,
     pub confirm_was_open: bool,
+    pub confirm_last_disc: Option<std::mem::Discriminant<ConfirmAction>>,
 
     // Native GitHub Auto-Updater state
     pub update_checking: bool,
@@ -475,6 +490,8 @@ impl GhostApp {
             selected_backup_idx: None,
             uninstall_wizard: None,
             leftover_modal: LeftoverModalState::default(),
+            leftover_scan_seq: 0,
+            leftover_delete_seq: 0,
             properties_program: None,
             properties_opened_at: 0.0,
             properties_note_buf: String::new(),
@@ -483,6 +500,7 @@ impl GhostApp {
             confirm_dialog: None,
             confirm_opened_at: 0.0,
             confirm_was_open: false,
+            confirm_last_disc: None,
             update_checking: false,
             update_downloading: false,
             update_download_pct: 0.0,
@@ -739,7 +757,90 @@ impl GhostApp {
         });
     }
 
+    /// Returns `true` while a non-interruptible modal operation (leftover deletion, update
+    /// download, running native uninstaller, or open confirmation dialog) is in flight.
+    pub fn has_locked_primary_modal(&self) -> bool {
+        self.leftover_modal.deleting
+            || self.update_downloading
+            || self
+                .uninstall_wizard
+                .as_ref()
+                .is_some_and(|w| w.phase == WizardPhase::RunningUninstaller)
+            || self.confirm_dialog.is_some()
+    }
+
+    /// Returns `true` if any modal dialog is currently visible.
+    pub fn has_any_modal_open(&self) -> bool {
+        self.confirm_dialog.is_some()
+            || self.leftover_modal.open
+            || self.uninstall_wizard.is_some()
+            || self.properties_program.is_some()
+            || self.groups_modal_open
+            || self.add_autorun_open
+            || self.update_modal_open
+    }
+
+    /// Dismiss any competing `Order::Middle` primary modal before opening a new one so two
+    /// primary modals never stack or fight for focus.
+    pub fn close_primary_modals(&mut self) {
+        self.properties_program = None;
+        self.properties_opened_at = 0.0;
+        self.groups_modal_open = false;
+        self.groups_modal_opened_at = 0.0;
+        self.add_autorun_open = false;
+        self.add_autorun_opened_at = 0.0;
+        if !self.update_downloading {
+            self.update_modal_open = false;
+            self.update_modal_opened_at = 0.0;
+        }
+        if self
+            .uninstall_wizard
+            .as_ref()
+            .is_some_and(|w| w.phase != WizardPhase::RunningUninstaller)
+        {
+            self.uninstall_wizard = None;
+        }
+        if self.leftover_modal.open && !self.leftover_modal.deleting {
+            self.leftover_modal.open = false;
+            self.leftover_modal.scanning = false;
+            self.leftover_modal.opened_at = 0.0;
+            self.leftover_modal.error_banner = None;
+            self.leftover_scan_seq = self.leftover_scan_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn open_groups_modal(&mut self, opened_at: f64) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
+        self.close_primary_modals();
+        self.groups_modal_open = true;
+        self.groups_modal_opened_at = opened_at;
+    }
+
+    pub fn open_add_autorun_modal(&mut self, opened_at: f64) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
+        self.close_primary_modals();
+        self.add_autorun_open = true;
+        self.add_autorun_opened_at = opened_at;
+    }
+
+    pub fn open_update_modal(&mut self, opened_at: f64) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
+        self.close_primary_modals();
+        self.update_modal_open = true;
+        self.update_modal_opened_at = opened_at;
+    }
+
     pub fn open_program_properties(&mut self, program: InstalledProgram, opened_at: f64) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
+        self.close_primary_modals();
         self.properties_note_buf = self
             .settings
             .program_notes
@@ -785,6 +886,10 @@ impl GhostApp {
     }
 
     pub fn open_uninstall_wizard(&mut self, program: InstalledProgram, silent: bool, opened_at: f64) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
+        self.close_primary_modals();
         self.uninstall_wizard = Some(UninstallWizardState {
             program,
             phase: WizardPhase::Confirm,
@@ -827,6 +932,12 @@ impl GhostApp {
         mode: ScanMode,
         opened_at: f64,
     ) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
+        self.close_primary_modals();
+        self.leftover_scan_seq = self.leftover_scan_seq.wrapping_add(1);
+        let scan_id = self.leftover_scan_seq;
         self.leftover_modal = LeftoverModalState {
             open: true,
             opened_at,
@@ -839,6 +950,8 @@ impl GhostApp {
             send_to_recycle_bin: self.settings.send_leftovers_to_recycle_bin,
             preloaded_trace: false,
             scanning: true,
+            deleting: false,
+            error_banner: None,
             items: Vec::new(),
             filter_text: String::new(),
             kind_tab: LeftoverFilterTab::All,
@@ -860,16 +973,21 @@ impl GhostApp {
                 custom_excluded_folders: ex_dirs,
                 custom_excluded_registry: ex_reg,
             });
-            let _ = tx.send(BgEvent::LeftoversLoaded(items));
+            let _ = tx.send(BgEvent::LeftoversLoaded { scan_id, items });
         });
     }
 
     pub fn open_preloaded_trace_leftovers(&mut self, trace: &TraceLog) {
+        if self.has_locked_primary_modal() {
+            return;
+        }
         let items = tracer::trace_to_leftovers(trace);
         if items.is_empty() {
             self.status_text = self.tr().status_traced_already_gone(&trace.program_name);
             return;
         }
+        self.close_primary_modals();
+        self.leftover_scan_seq = self.leftover_scan_seq.wrapping_add(1);
         self.leftover_modal = LeftoverModalState {
             open: true,
             opened_at: 0.0,
@@ -882,6 +1000,8 @@ impl GhostApp {
             send_to_recycle_bin: self.settings.send_leftovers_to_recycle_bin,
             preloaded_trace: true,
             scanning: false,
+            deleting: false,
+            error_banner: None,
             items,
             filter_text: String::new(),
             kind_tab: LeftoverFilterTab::All,
@@ -1040,10 +1160,12 @@ impl GhostApp {
                     self.track_items = items;
                     self.busy = false;
                 }
-                BgEvent::LeftoversLoaded(items) => {
-                    self.status_text = tr.status_loaded_leftovers(items.len());
-                    self.leftover_modal.items = items;
-                    self.leftover_modal.scanning = false;
+                BgEvent::LeftoversLoaded { scan_id, items } => {
+                    if scan_id == self.leftover_scan_seq && self.leftover_modal.open {
+                        self.status_text = tr.status_loaded_leftovers(items.len());
+                        self.leftover_modal.items = items;
+                        self.leftover_modal.scanning = false;
+                    }
                 }
                 BgEvent::UninstallerFinished { program, message } => {
                     self.busy = false;
@@ -1098,12 +1220,55 @@ impl GhostApp {
                         self.shred_queue.clear();
                     }
                     if kind == "Leftovers" {
-                        self.leftover_modal.open = false;
-                        self.spawn_load_programs();
+                        self.leftover_modal.deleting = false;
+                        if res.items_failed > 0 {
+                            self.leftover_modal.error_banner = Some(format_leftover_error(&res, tr));
+                            self.alert_banner = Some((res.message.clone(), true));
+                        } else {
+                            self.leftover_modal.open = false;
+                            self.leftover_modal.opened_at = 0.0;
+                            self.leftover_modal.error_banner = None;
+                            self.alert_banner = Some((res.message.clone(), false));
+                            self.spawn_load_programs();
+                        }
                     }
                     self.status_text = res.message;
                     self.history = self.store.load_history();
                     self.backups = self.store.load_backups();
+                }
+                BgEvent::LeftoversDeleted {
+                    delete_id,
+                    result,
+                    remaining,
+                } => {
+                    self.busy = false;
+                    self.progress_pct = None;
+                    self.status_text = result.message.clone();
+                    self.history = self.store.load_history();
+                    self.backups = self.store.load_backups();
+                    if delete_id != self.leftover_delete_seq {
+                        if result.items_processed > 0 {
+                            self.spawn_load_programs();
+                        }
+                        continue;
+                    }
+                    self.leftover_modal.deleting = false;
+                    if result.items_failed > 0 {
+                        self.leftover_modal.open = true;
+                        self.leftover_modal.items = remaining;
+                        self.leftover_modal.error_banner = Some(format_leftover_error(&result, tr));
+                        self.alert_banner = Some((result.message, true));
+                        if result.items_processed > 0 {
+                            self.spawn_load_programs();
+                        }
+                    } else {
+                        self.leftover_modal.open = false;
+                        self.leftover_modal.opened_at = 0.0;
+                        self.leftover_modal.error_banner = None;
+                        self.leftover_modal.items.clear();
+                        self.alert_banner = Some((result.message, false));
+                        self.spawn_load_programs();
+                    }
                 }
                 BgEvent::SimpleToast(msg) => {
                     self.busy = false;
@@ -1134,7 +1299,9 @@ impl GhostApp {
                     self.status_text = summary;
                     self.backups = self.store.load_backups();
                     self.history = self.store.load_history();
-                    if !found.is_empty() {
+                    if !found.is_empty() && !self.has_locked_primary_modal() {
+                        self.close_primary_modals();
+                        self.leftover_scan_seq = self.leftover_scan_seq.wrapping_add(1);
                         self.leftover_modal = LeftoverModalState {
                             open: true,
                             opened_at: ctx.input(|i| i.time),
@@ -1147,6 +1314,8 @@ impl GhostApp {
                             send_to_recycle_bin: self.settings.send_leftovers_to_recycle_bin,
                             preloaded_trace: true,
                             scanning: false,
+                            deleting: false,
+                            error_banner: None,
                             items: found,
                             filter_text: String::new(),
                             kind_tab: LeftoverFilterTab::All,
@@ -1161,9 +1330,8 @@ impl GhostApp {
                             self.update_status_text = tr.updates_available_status(&rel.version);
                             self.status_text = tr.updates_available_status(&rel.version);
                             self.available_update = Some(rel);
-                            if !silent {
-                                self.update_modal_open = true;
-                                self.update_modal_opened_at = ctx.input(|i| i.time);
+                            if !silent && !self.has_locked_primary_modal() {
+                                self.open_update_modal(ctx.input(|i| i.time));
                             }
                         }
                         Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
@@ -1262,7 +1430,7 @@ impl GhostApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if dropped.is_empty() {
+        if dropped.is_empty() || self.has_locked_primary_modal() {
             return;
         }
         if self.tab == ActiveTab::Shredder {
@@ -1276,14 +1444,16 @@ impl GhostApp {
             if let Some(first) = dropped.first() {
                 self.spawn_trace_installer(first.to_string_lossy().to_string());
             }
-        } else if let Some(first) = dropped.first() {
-            let name = first.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let dir = if first.is_dir() {
-                first.to_string_lossy().to_string()
-            } else {
-                first.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
-            };
-            self.spawn_scan_leftovers(name, String::new(), dir, String::new(), self.settings.default_scan_mode);
+        } else if !self.has_any_modal_open() {
+            if let Some(first) = dropped.first() {
+                let name = first.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let dir = if first.is_dir() {
+                    first.to_string_lossy().to_string()
+                } else {
+                    first.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()
+                };
+                self.spawn_scan_leftovers(name, String::new(), dir, String::new(), self.settings.default_scan_mode);
+            }
         }
     }
 
@@ -1576,17 +1746,31 @@ impl GhostApp {
                 let pub_name = self.leftover_modal.publisher.clone();
                 let use_recycle = self.leftover_modal.send_to_recycle_bin;
                 let auto_backup = self.settings.create_registry_backup_before_uninstall;
+                let ex_dirs = self.settings.custom_excluded_folders.clone();
+                let ex_reg = self.settings.custom_excluded_registry_paths.clone();
                 let tx = self.tx.clone();
                 let store = self.store.clone();
                 self.busy = true;
+                self.leftover_modal.deleting = true;
+                self.leftover_modal.error_banner = None;
+                self.leftover_delete_seq = self.leftover_delete_seq.wrapping_add(1);
+                let delete_id = self.leftover_delete_seq;
                 self.status_text = tr.status_cleaning_leftovers(&prog_name);
 
                 std::thread::spawn(move || {
                     if auto_backup {
+                        let mut seen_reg = std::collections::HashSet::new();
                         let reg_keys: Vec<String> = items
                             .iter()
-                            .filter(|i| i.selected && i.kind == LeftoverKind::RegistryKey)
-                            .map(|i| i.path.clone())
+                            .filter(|i| i.selected)
+                            .filter_map(|i| match i.kind {
+                                LeftoverKind::RegistryKey => Some(i.path.clone()),
+                                LeftoverKind::RegistryValue => {
+                                    i.path.rsplit_once("::").map(|(k, _)| k.to_string())
+                                }
+                                LeftoverKind::File | LeftoverKind::Folder => None,
+                            })
+                            .filter(|k| seen_reg.insert(k.to_ascii_lowercase()))
                             .collect();
                         if !reg_keys.is_empty() {
                             let _ = system_tools::export_multiple_registry_backups(
@@ -1596,7 +1780,13 @@ impl GhostApp {
                             );
                         }
                     }
-                    let res = leftovers::delete_leftovers(&items, use_recycle, true);
+                    let res = leftovers::delete_leftovers_with_exclusions(
+                        &items,
+                        use_recycle,
+                        true,
+                        &ex_dirs,
+                        &ex_reg,
+                    );
                     store.append_history(UninstallHistoryEntry {
                         id: short_id(),
                         timestamp_utc: Utc::now(),
@@ -1607,7 +1797,12 @@ impl GhostApp {
                         bytes_freed: res.bytes_freed,
                         notes: res.message.clone(),
                     });
-                    let _ = tx.send(BgEvent::OperationDone("Leftovers".into(), res));
+                    let remaining = retain_failed_or_unselected_leftovers(items, &res);
+                    let _ = tx.send(BgEvent::LeftoversDeleted {
+                        delete_id,
+                        result: res,
+                        remaining,
+                    });
                 });
             }
             ConfirmAction::StartEvidenceWipe => {
@@ -1694,19 +1889,35 @@ impl eframe::App for GhostApp {
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) && !self.busy {
             self.refresh_active_tab();
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !ctx.memory(|m| m.any_popup_open())
+        {
             if self.confirm_dialog.is_some() {
                 self.confirm_dialog = None;
+                self.confirm_was_open = false;
+                self.confirm_opened_at = 0.0;
+                self.confirm_last_disc = None;
             } else if self.add_autorun_open {
                 self.add_autorun_open = false;
+                self.add_autorun_opened_at = 0.0;
             } else if self.groups_modal_open {
                 self.groups_modal_open = false;
+                self.groups_modal_opened_at = 0.0;
             } else if self.properties_program.is_some() {
                 self.properties_program = None;
+                self.properties_opened_at = 0.0;
             } else if self.update_modal_open && !self.update_downloading {
                 self.update_modal_open = false;
-            } else if self.leftover_modal.open && !self.leftover_modal.scanning {
+                self.update_modal_opened_at = 0.0;
+            } else if self.leftover_modal.open
+                && !self.leftover_modal.scanning
+                && !self.leftover_modal.deleting
+                && !self.busy
+            {
                 self.leftover_modal.open = false;
+                self.leftover_modal.opened_at = 0.0;
+                self.leftover_modal.error_banner = None;
+                self.leftover_scan_seq = self.leftover_scan_seq.wrapping_add(1);
             } else if let Some(ref w) = self.uninstall_wizard {
                 if w.phase != WizardPhase::RunningUninstaller {
                     self.uninstall_wizard = None;
@@ -1886,8 +2097,7 @@ impl eframe::App for GhostApp {
                         if let Some(ref rel) = self.available_update {
                             let badge_lbl = tr.updates_available_badge(&rel.version);
                             if theme::primary_icon_button(ui, IconKind::QuickBolt, &badge_lbl).clicked() {
-                                self.update_modal_open = true;
-                                self.update_modal_opened_at = ctx.input(|i| i.time);
+                                self.open_update_modal(ctx.input(|i| i.time));
                             }
                         }
                         theme::pill_badge(ui, &self.active_metric_pill(), palette::ACCENT_WINE_SOFT);
@@ -1948,6 +2158,9 @@ impl eframe::App for GhostApp {
                     ActiveTab::Settings => views::tools_backup_settings_view::show_settings(self, ui),
                 }
             });
+
+        // Synchronize confirm-modal transition timer BEFORE any base modal computes its scrim.
+        self.sync_confirm_modal_state(ctx);
 
         // Revo-style 3-Step Uninstall Wizard (with Win11 Fluent motion)
         views::uninstall_wizard::show(self, ctx);
@@ -2050,21 +2263,47 @@ impl GhostApp {
         }
     }
 
+    fn sync_confirm_modal_state(&mut self, ctx: &egui::Context) {
+        if let Some(ref pending) = self.confirm_dialog {
+            let disc = std::mem::discriminant(pending);
+            if !self.confirm_was_open || self.confirm_last_disc != Some(disc) {
+                self.confirm_opened_at = ctx.input(|i| i.time);
+                self.confirm_was_open = true;
+                self.confirm_last_disc = Some(disc);
+                ctx.memory_mut(|m| m.close_popup());
+            }
+        } else {
+            self.confirm_was_open = false;
+            self.confirm_opened_at = 0.0;
+            self.confirm_last_disc = None;
+        }
+    }
+
+    pub fn confirm_overlay_eased(&self, ctx: &egui::Context) -> f32 {
+        if self.confirm_dialog.is_some() && self.confirm_opened_at > 0.0 {
+            theme::modal_motion_progress(ctx, self.confirm_opened_at)
+        } else {
+            0.0
+        }
+    }
+
     fn show_properties_modal(&mut self, ctx: &egui::Context) {
         let Some(prog) = self.properties_program.clone() else {
             return;
         };
+        if self.properties_opened_at <= 0.0 {
+            self.properties_opened_at = ctx.input(|i| i.time);
+        }
 
         let tr = self.tr();
         let eased = theme::modal_motion_progress(ctx, self.properties_opened_at);
-        let y_offset = theme::modal_glide_offset(eased);
+        let backdrop_alpha = theme::modal_backdrop_alpha(eased, self.confirm_overlay_eased(ctx));
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 100.0).clamp(500.0, 620.0);
+        let title = tr.props_modal_title(&prog.display_name);
         let icon_tex = self.program_icons.get(&prog.registry_key_path).and_then(|o| o.as_ref()).cloned();
+        let confirm_open = self.confirm_dialog.is_some();
 
-        theme::paint_modal_scrim(ctx, "ghost_props_scrim", egui::Order::Middle, eased);
-
-        let mut open = true;
         let mut close_clicked = false;
         let mut save_note = false;
         let mut open_reg = false;
@@ -2072,24 +2311,23 @@ impl GhostApp {
         let mut open_web = false;
         let mut search_web = false;
 
-        egui::Window::new(tr.props_modal_title(&prog.display_name))
-            .id(egui::Id::new("ghost_program_properties_modal"))
-            .order(egui::Order::Middle)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .constrain_to(screen.shrink(16.0))
-            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
-            .min_width(modal_w)
-            .max_width(modal_w)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(0.28 + 0.72 * eased);
-                let inner_w = (modal_w - 24.0).max(460.0);
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-
-                theme::paint_modal_accent_bar(ui, eased);
-                ui.add_space(8.0);
+        let modal_resp = theme::show_modal_dialog(
+            ctx,
+            theme::ModalConfig {
+                id_salt: "ghost_program_properties_modal",
+                title: &title,
+                order: egui::Order::Middle,
+                width: modal_w,
+                fixed_height: None,
+                eased_t: eased,
+                backdrop_alpha,
+                closable: true,
+                close_enabled: !confirm_open,
+                accent_stroke: None,
+            },
+            |ui| {
+                let inner_w = ui.available_width().max(460.0);
+                ui.add_space(2.0);
 
                 // Identity header
                 Frame::new()
@@ -2214,10 +2452,12 @@ impl GhostApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
-        if !open || close_clicked {
+        if modal_resp.close_clicked || close_clicked {
             self.properties_program = None;
+            self.properties_opened_at = 0.0;
         }
         if save_note {
             let trimmed = self.properties_note_buf.trim().to_string();
@@ -2248,37 +2488,36 @@ impl GhostApp {
         if !self.groups_modal_open {
             return;
         }
+        if self.groups_modal_opened_at <= 0.0 {
+            self.groups_modal_opened_at = ctx.input(|i| i.time);
+        }
         let tr = self.tr();
         let eased = theme::modal_motion_progress(ctx, self.groups_modal_opened_at);
-        let y_offset = theme::modal_glide_offset(eased);
+        let backdrop_alpha = theme::modal_backdrop_alpha(eased, self.confirm_overlay_eased(ctx));
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 120.0).clamp(420.0, 500.0);
+        let confirm_open = self.confirm_dialog.is_some();
 
-        theme::paint_modal_scrim(ctx, "ghost_groups_scrim", egui::Order::Middle, eased);
-
-        let mut open = self.groups_modal_open;
         let mut close_clicked = false;
         let mut add_group = false;
         let mut remove_group: Option<String> = None;
 
-        egui::Window::new(tr.groups_modal_title())
-            .id(egui::Id::new("ghost_groups_manager_modal"))
-            .order(egui::Order::Middle)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .constrain_to(screen.shrink(16.0))
-            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
-            .min_width(modal_w)
-            .max_width(modal_w)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(0.28 + 0.72 * eased);
-                let inner_w = (modal_w - 24.0).max(380.0);
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-
-                theme::paint_modal_accent_bar(ui, eased);
-                ui.add_space(8.0);
+        let modal_resp = theme::show_modal_dialog(
+            ctx,
+            theme::ModalConfig {
+                id_salt: "ghost_groups_manager_modal",
+                title: tr.groups_modal_title(),
+                order: egui::Order::Middle,
+                width: modal_w,
+                fixed_height: None,
+                eased_t: eased,
+                backdrop_alpha,
+                closable: true,
+                close_enabled: !confirm_open,
+                accent_stroke: None,
+            },
+            |ui| {
+                ui.add_space(2.0);
                 ui.label(RichText::new(tr.groups_desc()).size(12.0).color(palette::TEXT_SECONDARY));
                 ui.add_space(8.0);
 
@@ -2340,10 +2579,12 @@ impl GhostApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
-        if !open || close_clicked {
+        if modal_resp.close_clicked || close_clicked {
             self.groups_modal_open = false;
+            self.groups_modal_opened_at = 0.0;
         }
         if add_group {
             let trimmed = self.new_group_input.trim().to_string();
@@ -2378,36 +2619,36 @@ impl GhostApp {
         if !self.add_autorun_open {
             return;
         }
+        if self.add_autorun_opened_at <= 0.0 {
+            self.add_autorun_opened_at = ctx.input(|i| i.time);
+        }
         let tr = self.tr();
         let eased = theme::modal_motion_progress(ctx, self.add_autorun_opened_at);
-        let y_offset = theme::modal_glide_offset(eased);
+        let backdrop_alpha = theme::modal_backdrop_alpha(eased, self.confirm_overlay_eased(ctx));
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 120.0).clamp(440.0, 520.0);
+        let confirm_open = self.confirm_dialog.is_some();
 
-        theme::paint_modal_scrim(ctx, "ghost_add_autorun_scrim", egui::Order::Middle, eased);
-
-        let mut open = self.add_autorun_open;
         let mut cancel = false;
         let mut submit = false;
 
-        egui::Window::new(tr.add_autorun_modal_title())
-            .id(egui::Id::new("ghost_add_autorun_modal"))
-            .order(egui::Order::Middle)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .constrain_to(screen.shrink(16.0))
-            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
-            .min_width(modal_w)
-            .max_width(modal_w)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(0.28 + 0.72 * eased);
-                let inner_w = (modal_w - 24.0).max(400.0);
-                ui.set_min_width(inner_w);
-                ui.set_max_width(inner_w);
-
-                theme::paint_modal_accent_bar(ui, eased);
-                ui.add_space(8.0);
+        let modal_resp = theme::show_modal_dialog(
+            ctx,
+            theme::ModalConfig {
+                id_salt: "ghost_add_autorun_modal",
+                title: tr.add_autorun_modal_title(),
+                order: egui::Order::Middle,
+                width: modal_w,
+                fixed_height: None,
+                eased_t: eased,
+                backdrop_alpha,
+                closable: true,
+                close_enabled: !confirm_open,
+                accent_stroke: None,
+            },
+            |ui| {
+                let inner_w = ui.available_width().max(380.0);
+                ui.add_space(2.0);
 
                 ui.label(RichText::new(tr.add_autorun_name_label()).size(12.0).color(palette::TEXT_SECONDARY));
                 ui.add(
@@ -2472,13 +2713,15 @@ impl GhostApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
-        if !open || cancel {
+        if modal_resp.close_clicked || cancel {
             self.add_autorun_open = false;
+            self.add_autorun_opened_at = 0.0;
         }
         if submit {
-            let exe = self.add_autorun_exe.trim();
+            let exe = self.add_autorun_exe.trim().trim_matches('"');
             let args = self.add_autorun_args.trim();
             let cmd = if args.is_empty() {
                 format!("\"{exe}\"")
@@ -2496,6 +2739,7 @@ impl GhostApp {
                 self.add_autorun_exe.clear();
                 self.add_autorun_args.clear();
                 self.add_autorun_open = false;
+                self.add_autorun_opened_at = 0.0;
                 self.spawn_load_autoruns();
             }
         }
@@ -2507,39 +2751,41 @@ impl GhostApp {
         }
         let Some(rel) = self.available_update.clone() else {
             self.update_modal_open = false;
+            self.update_modal_opened_at = 0.0;
             return;
         };
+        if self.update_modal_opened_at <= 0.0 {
+            self.update_modal_opened_at = ctx.input(|i| i.time);
+        }
 
         let tr = self.tr();
         let eased = theme::modal_motion_progress(ctx, self.update_modal_opened_at);
-        let y_offset = theme::modal_glide_offset(eased);
+        let backdrop_alpha = theme::modal_backdrop_alpha(eased, self.confirm_overlay_eased(ctx));
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 120.0).clamp(480.0, 560.0);
+        let title = tr.updates_modal_title(&rel.version);
+        let confirm_open = self.confirm_dialog.is_some();
 
-        theme::paint_modal_scrim(ctx, "ghost_update_scrim", egui::Order::Middle, eased);
-
-        let mut open = self.update_modal_open;
         let mut close_clicked = false;
         let mut install_clicked = false;
         let mut github_clicked = false;
 
-        egui::Window::new(tr.updates_modal_title(&rel.version))
-            .id(egui::Id::new("ghost_auto_update_modal"))
-            .order(egui::Order::Middle)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .constrain_to(screen.shrink(16.0))
-            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
-            .min_width(modal_w)
-            .max_width(modal_w)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(0.28 + 0.72 * eased);
-                ui.set_min_width(modal_w - 24.0);
-                ui.set_max_width(modal_w - 24.0);
-
-                theme::paint_modal_accent_bar(ui, eased);
-                ui.add_space(8.0);
+        let modal_resp = theme::show_modal_dialog(
+            ctx,
+            theme::ModalConfig {
+                id_salt: "ghost_auto_update_modal",
+                title: &title,
+                order: egui::Order::Middle,
+                width: modal_w,
+                fixed_height: None,
+                eased_t: eased,
+                backdrop_alpha,
+                closable: true,
+                close_enabled: !self.update_downloading && !confirm_open,
+                accent_stroke: None,
+            },
+            |ui| {
+                ui.add_space(2.0);
 
                 // Version & size transition banner
                 Frame::new()
@@ -2615,10 +2861,12 @@ impl GhostApp {
                         });
                     });
                 });
-            });
+            },
+        );
 
-        if !open || (close_clicked && !self.update_downloading) {
+        if (modal_resp.close_clicked || close_clicked) && !self.update_downloading {
             self.update_modal_open = false;
+            self.update_modal_opened_at = 0.0;
         }
         if github_clicked {
             use std::os::windows::process::CommandExt;
@@ -2634,16 +2882,13 @@ impl GhostApp {
 
     fn show_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(ref pending) = self.confirm_dialog else {
-            self.confirm_was_open = false;
             return;
         };
 
-        if !self.confirm_was_open {
-            self.confirm_opened_at = ctx.input(|i| i.time);
-            self.confirm_was_open = true;
-        }
         let eased = theme::modal_motion_progress(ctx, self.confirm_opened_at);
-        let y_offset = theme::modal_glide_offset(eased);
+        let backdrop_alpha = theme::modal_backdrop_alpha(eased, 0.0);
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 80.0).clamp(360.0, 460.0);
 
         let tr = self.tr();
         let (title, body, danger) = match pending {
@@ -2716,10 +2961,30 @@ impl GhostApp {
                 (tr.confirm_tracks_title(), tr.confirm_tracks_body(count), true)
             }
             ConfirmAction::DeleteLeftovers => {
-                let count = self.leftover_modal.items.iter().filter(|i| i.selected).count();
+                let mut reg_count = 0usize;
+                let mut fs_count = 0usize;
+                let mut needs_uac = false;
+                for item in self.leftover_modal.items.iter().filter(|i| i.selected) {
+                    match item.kind {
+                        LeftoverKind::RegistryKey | LeftoverKind::RegistryValue => {
+                            reg_count += 1;
+                        }
+                        LeftoverKind::File | LeftoverKind::Folder => {
+                            fs_count += 1;
+                        }
+                    }
+                    if !self.is_admin && leftovers::leftover_requires_elevation(item) {
+                        needs_uac = true;
+                    }
+                }
                 (
                     tr.confirm_leftovers_title(),
-                    tr.confirm_leftovers_body(count, self.leftover_modal.send_to_recycle_bin),
+                    tr.confirm_leftovers_body_detailed(
+                        reg_count,
+                        fs_count,
+                        self.leftover_modal.send_to_recycle_bin,
+                        needs_uac,
+                    ),
                     true,
                 )
             }
@@ -2743,28 +3008,30 @@ impl GhostApp {
         let mut confirmed = false;
         let mut canceled = false;
 
-        theme::paint_modal_scrim(ctx, "ghost_confirm_scrim", egui::Order::Foreground, eased);
-
-        egui::Window::new(title)
-            .id(egui::Id::new("ghost_confirm_modal"))
-            .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, y_offset])
-            .default_width(440.0)
-            .max_width(440.0)
-            .show(ctx, |ui| {
-                ui.multiply_opacity(0.28 + 0.72 * eased);
-                theme::paint_modal_accent_bar(ui, eased);
-                ui.add_space(8.0);
+        theme::show_modal_dialog(
+            ctx,
+            theme::ModalConfig {
+                id_salt: "ghost_confirm_modal",
+                title,
+                order: egui::Order::Foreground,
+                width: modal_w,
+                fixed_height: None,
+                eased_t: eased,
+                backdrop_alpha,
+                closable: false,
+                close_enabled: false,
+                accent_stroke: danger.then_some(palette::ACCENT_WINE_BRIGHT),
+            },
+            |ui| {
+                ui.add_space(2.0);
                 ui.horizontal_top(|ui| {
                     if danger {
                         icons::paint_icon(ui, IconKind::Warning, 22.0, palette::ACCENT_WINE_BRIGHT);
                         ui.add_space(4.0);
                     }
-                    ui.label(RichText::new(body).color(palette::TEXT_PRIMARY));
+                    ui.add(egui::Label::new(RichText::new(body).color(palette::TEXT_PRIMARY)).wrap());
                 });
-                ui.add_space(16.0);
+                ui.add_space(14.0);
                 theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let go = if danger {
@@ -2780,16 +3047,90 @@ impl GhostApp {
                         }
                     });
                 });
-            });
+            },
+        );
 
         if confirmed {
             if let Some(action) = self.confirm_dialog.take() {
+                self.confirm_was_open = false;
+                self.confirm_opened_at = 0.0;
+                self.confirm_last_disc = None;
                 self.execute_confirmed_action(action);
             }
         } else if canceled {
             self.confirm_dialog = None;
+            self.confirm_was_open = false;
+            self.confirm_opened_at = 0.0;
+            self.confirm_last_disc = None;
         }
     }
+}
+
+fn format_leftover_error(res: &OperationResult, tr: Tr) -> String {
+    match res.errors.first() {
+        Some(first_err) => format!("{} — {} {}", res.message, tr.leftovers_error_prefix(), first_err),
+        None => res.message.clone(),
+    }
+}
+
+fn error_mentions_path(err_lower: &str, path_lower: &str) -> bool {
+    let Some(pos) = err_lower.find(path_lower) else {
+        return false;
+    };
+    let after = err_lower.as_bytes().get(pos + path_lower.len()).copied();
+    matches!(
+        after,
+        None | Some(b' ') | Some(b'(') | Some(b')') | Some(b';') | Some(b',') | Some(b'\n') | Some(b'\r')
+    )
+}
+
+fn retain_failed_or_unselected_leftovers(
+    items: Vec<LeftoverItem>,
+    res: &OperationResult,
+) -> Vec<LeftoverItem> {
+    if res.items_failed == 0 {
+        return Vec::new();
+    }
+    if !res.failed_paths.is_empty() {
+        let failed_set: std::collections::HashSet<String> = res
+            .failed_paths
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        return items
+            .into_iter()
+            .filter(|it| {
+                !it.selected || failed_set.contains(&it.path.trim().to_ascii_lowercase())
+            })
+            .collect();
+    }
+    let lower_errors: Vec<String> = res.errors.iter().map(|e| e.to_ascii_lowercase()).collect();
+    let matched_any = items.iter().any(|it| {
+        if !it.selected {
+            return false;
+        }
+        let lp = it.path.to_ascii_lowercase();
+        lower_errors.iter().any(|e| error_mentions_path(e, &lp))
+    });
+    items
+        .into_iter()
+        .filter(|it| {
+            if !it.selected {
+                return true;
+            }
+            if matched_any {
+                let lp = it.path.to_ascii_lowercase();
+                lower_errors.iter().any(|e| error_mentions_path(e, &lp))
+            } else {
+                match it.kind {
+                    LeftoverKind::File | LeftoverKind::Folder => {
+                        std::path::Path::new(&it.path).exists()
+                    }
+                    LeftoverKind::RegistryKey | LeftoverKind::RegistryValue => true,
+                }
+            }
+        })
+        .collect()
 }
 
 fn sidebar_action_button(

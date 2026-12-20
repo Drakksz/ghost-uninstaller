@@ -232,8 +232,13 @@ pub fn open_in_explorer(path: &str, select_file: bool) {
 }
 
 /// Jump directly to a Windows Registry key in `regedit.exe` by updating `LastKey` first.
+/// Automatically strips trailing `::value_name` when given a registry value artifact path.
 pub fn open_in_regedit(reg_path: &str) -> (bool, String) {
-    let trimmed = reg_path.trim().trim_end_matches('\\');
+    let key_only = reg_path
+        .rsplit_once("::")
+        .map(|(k, _)| k)
+        .unwrap_or(reg_path);
+    let trimmed = key_only.trim().trim_end_matches('\\');
     if trimmed.is_empty() {
         return (false, "Registry path is empty.".into());
     }

@@ -449,6 +449,8 @@ pub struct OperationResult {
     pub bytes_freed: u64,
     pub message: String,
     pub errors: Vec<String>,
+    #[serde(default)]
+    pub failed_paths: Vec<String>,
 }
 
 pub fn format_bytes(bytes: u64) -> String {

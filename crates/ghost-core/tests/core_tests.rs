@@ -5,13 +5,17 @@ use ghost_core::junk::{
     scan_junk_report, wildcard_match,
 };
 use ghost_core::leftovers::{
-    extract_pwa_app_id, extract_search_tokens, is_browser_web_app, is_protected_folder_path,
-    is_protected_registry_path, is_vendor_root_folder, is_vendor_root_reg_path, matches_any_token,
-    parse_registry_path, registry_key_exists, scan_leftovers_with_context, ScanContext,
+    delete_leftovers, delete_leftovers_with_exclusions, elevated_result_path_for_manifest,
+    extract_pwa_app_id, extract_search_tokens, is_browser_web_app, is_browser_web_app_for_program,
+    is_direct_run_key, is_direct_uninstall_entry, is_protected_folder_path,
+    is_protected_registry_path, is_vendor_root_folder, is_vendor_root_reg_path,
+    leftover_requires_elevation, matches_any_token, parse_registry_path, registry_key_exists,
+    run_elevated_leftover_delete_manifest, scan_leftovers_with_context, ScanContext,
 };
 use ghost_core::models::{
-    format_bytes, AppSettings, InstalledProgram, JunkFileItem, Language, ScanMode, ShredAlgorithm,
-    TrackCategory, TrackCleanerItem, UninstallHistoryEntry, WindowsAppPackage,
+    format_bytes, AppSettings, ConfidenceLevel, InstalledProgram, JunkFileItem, Language,
+    LeftoverItem, LeftoverKind, OperationResult, ScanMode, ShredAlgorithm, TrackCategory,
+    TrackCleanerItem, UninstallHistoryEntry, WindowsAppPackage,
 };
 use ghost_core::programs::{
     classify_program, deduplicate_programs, export_programs, get_installed_programs,
@@ -1411,4 +1415,365 @@ fn test_elevated_uninstall_manifest_refuses_non_uninstall_keys() {
     let ok_code = run_elevated_uninstall_key_delete_manifest(&clean_manifest);
     assert_eq!(ok_code, 0);
     assert!(!clean_manifest.exists());
+}
+
+fn make_leftover(kind: LeftoverKind, path: &str, size_bytes: u64, selected: bool) -> LeftoverItem {
+    LeftoverItem {
+        kind,
+        path: path.to_string(),
+        detail: "test".into(),
+        size_bytes,
+        confidence: ConfidenceLevel::High,
+        discovered_in_mode: ScanMode::Moderate,
+        is_locked: false,
+        locking_processes: Vec::new(),
+        selected,
+    }
+}
+
+#[test]
+fn test_is_browser_web_app_distinguishes_pwas_from_real_browsers() {
+    // Real host browsers (captured from live Windows Uninstall entries) MUST return false
+    let edge_cmd = r#""C:\Program Files (x86)\Microsoft\Edge\Application\159.0.4402.72\Installer\setup.exe" --uninstall --msedge --channel=stable --system-level --verbose-logging"#;
+    let edge_loc = r"C:\Program Files (x86)\Microsoft\Edge\Application";
+    assert!(!is_browser_web_app(Some(edge_cmd), Some(edge_loc)));
+    assert!(!is_browser_web_app_for_program("Microsoft Edge", Some(edge_cmd), Some(edge_loc)));
+    assert!(!is_browser_web_app_for_program("Microsoft Edge", None, Some(edge_loc)));
+
+    let chrome_cmd = r#""C:\Program Files\Google\Chrome\Application\159.0.8154.112\Installer\setup.exe" --uninstall --channel=stable --system-level --verbose-logging"#;
+    let chrome_loc = r"C:\Program Files\Google\Chrome\Application";
+    assert!(!is_browser_web_app(Some(chrome_cmd), Some(chrome_loc)));
+    assert!(!is_browser_web_app_for_program("Google Chrome", Some(chrome_cmd), Some(chrome_loc)));
+    assert!(!is_browser_web_app(
+        Some("MsiExec.exe /X{12345678-1234-1234-1234-1234567890AB}"),
+        Some(chrome_loc),
+    ));
+
+    let brave_cmd = r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\159.1.101.67\Installer\setup.exe" --uninstall --system-level"#;
+    let brave_loc = r"C:\Program Files\BraveSoftware\Brave-Browser\Application";
+    assert!(!is_browser_web_app(Some(brave_cmd), Some(brave_loc)));
+
+    let vivaldi_cmd = r#""C:\Users\Test\AppData\Local\Vivaldi\Application\6.9.0\Installer\setup.exe" --uninstall --vivaldi"#;
+    let vivaldi_loc = r"C:\Users\Test\AppData\Local\Vivaldi\Application";
+    assert!(!is_browser_web_app(Some(vivaldi_cmd), Some(vivaldi_loc)));
+
+    // Real Chromium/Edge/Brave/Vivaldi PWAs MUST return true
+    let chrome_pwa = r#""C:\Program Files\Google\Chrome\Application\chrome_proxy.exe" --profile-directory=Default --uninstall-app-id=caidcmannjgahlnbpmidmiecjcoiiigg"#;
+    assert!(is_browser_web_app(Some(chrome_pwa), Some(chrome_loc)));
+    assert!(is_browser_web_app_for_program("Gemini", Some(chrome_pwa), Some(chrome_loc)));
+    assert!(is_browser_web_app(
+        Some(r#""C:\Program Files (x86)\Microsoft\Edge\Application\msedge_proxy.exe" --app-id=abcdef123456"#),
+        Some(edge_loc),
+    ));
+    assert!(is_browser_web_app(
+        Some(r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\brave_proxy.exe""#),
+        Some(brave_loc),
+    ));
+    assert!(is_browser_web_app(
+        Some(r#""C:\Users\Test\AppData\Local\Vivaldi\Application\vivaldi_proxy.exe""#),
+        Some(vivaldi_loc),
+    ));
+
+    // Safety invariant: empty/absent uninstall string with shared browser dir stays true for non-browsers
+    assert!(is_browser_web_app(None, Some(chrome_loc)));
+    assert!(is_browser_web_app(Some(""), Some("C:/Program Files/Google/Chrome/Application")));
+    assert!(is_browser_web_app_for_program("Gemini", None, Some(chrome_loc)));
+}
+
+#[test]
+fn test_is_direct_uninstall_entry_variants() {
+    assert!(is_direct_uninstall_entry(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MyApp"
+    ));
+    assert!(is_direct_uninstall_entry(
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge"
+    ));
+    assert!(is_direct_uninstall_entry(
+        r"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Google Chrome"
+    ));
+    assert!(is_direct_uninstall_entry(
+        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Gemini"
+    ));
+
+    // Must strictly reject Uninstall root, trailing slashes, empty/whitespace leaves, nested subkeys & non-Uninstall keys
+    assert!(!is_direct_uninstall_entry(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    ));
+    assert!(!is_direct_uninstall_entry(
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\"
+    ));
+    assert!(!is_direct_uninstall_entry(
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MyApp\SubKey"
+    ));
+    assert!(!is_direct_uninstall_entry(
+        r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\   "
+    ));
+    assert!(!is_direct_uninstall_entry(
+        r"HKCU\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Fake"
+    ));
+    assert!(!is_direct_uninstall_entry(r"HKLM\SOFTWARE\Microsoft\Windows"));
+}
+
+#[test]
+fn test_leftover_requires_elevation_classification() {
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let temp = TempDir::new().unwrap();
+
+    assert!(leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryKey,
+        r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge",
+        0,
+        true,
+    )));
+    assert!(leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryKey,
+        r"HKLM\SOFTWARE\CustomVendor\GhostDemo",
+        0,
+        true,
+    )));
+    assert!(leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryKey,
+        r"HKCR\GhostDemoFile",
+        0,
+        true,
+    )));
+    assert!(leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryValue,
+        r"HKLM\SOFTWARE\CustomVendor\GhostDemo::Setting",
+        0,
+        true,
+    )));
+    assert!(leftover_requires_elevation(&make_leftover(
+        LeftoverKind::Folder,
+        &format!(r"{pf}\__GhostTestApp_NoExist__"),
+        0,
+        true,
+    )));
+
+    // Protected, vendor roots, invalid value paths, HKCU and user temp must return false
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryKey,
+        r"HKLM\SOFTWARE\Microsoft\Windows",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryKey,
+        r"HKLM\SOFTWARE\Google",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryValue,
+        r"HKLM\SOFTWARE\Microsoft\Windows::Blocked",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryValue,
+        r"HKLM\SOFTWARE\CustomVendor\NoSeparator",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryKey,
+        r"HKCU\SOFTWARE\GhostDemo",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::Folder,
+        r"C:\Windows\System32",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::Folder,
+        &format!(r"{pf}\Google"),
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::Folder,
+        &temp.path().to_string_lossy(),
+        0,
+        true,
+    )));
+}
+
+#[test]
+fn test_delete_leftovers_refuses_protected_and_deletes_temp_items() {
+    let dir = TempDir::new().unwrap();
+    let temp_file = dir.path().join("stale_leftover.dat");
+    fs::write(&temp_file, vec![0xAA; 2048]).unwrap();
+
+    let temp_folder = dir.path().join("stale_app_dir");
+    fs::create_dir_all(temp_folder.join("nested")).unwrap();
+    fs::write(temp_folder.join("nested").join("cache.bin"), vec![0xBB; 4096]).unwrap();
+
+    let unselected_file = dir.path().join("keep_me.dat");
+    fs::write(&unselected_file, vec![0xCC; 128]).unwrap();
+
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let vendor_dir = format!(r"{pf}\Google");
+
+    let items = vec![
+        make_leftover(LeftoverKind::RegistryKey, r"HKLM\SOFTWARE\Microsoft\Windows", 0, true),
+        make_leftover(LeftoverKind::RegistryKey, r"HKLM\SOFTWARE\Google", 0, true),
+        make_leftover(
+            LeftoverKind::RegistryValue,
+            r"HKLM\SOFTWARE\Microsoft\Windows::TestVal",
+            0,
+            true,
+        ),
+        make_leftover(LeftoverKind::RegistryValue, r"HKCU\SOFTWARE\MissingSeparator", 0, true),
+        make_leftover(LeftoverKind::Folder, r"C:\Windows\System32", 0, true),
+        make_leftover(
+            LeftoverKind::File,
+            r"C:\Windows\__GhostRefusedNonExistent_9999__.tmp",
+            0,
+            true,
+        ),
+        make_leftover(LeftoverKind::Folder, &vendor_dir, 0, true),
+        make_leftover(LeftoverKind::File, &temp_file.to_string_lossy(), 2048, true),
+        make_leftover(LeftoverKind::Folder, &temp_folder.to_string_lossy(), 4096, true),
+        make_leftover(LeftoverKind::File, &unselected_file.to_string_lossy(), 128, false),
+    ];
+
+    let res = delete_leftovers(&items, false, false);
+    assert!(!res.success);
+    assert_eq!(res.items_processed, 2);
+    assert_eq!(res.items_failed, 7);
+    assert_eq!(res.bytes_freed, 6144);
+    assert_eq!(res.failed_paths.len(), 7);
+    assert_eq!(res.errors.len(), 7);
+    assert!(res.failed_paths.iter().any(|p| p == r"HKLM\SOFTWARE\Microsoft\Windows"));
+    assert!(res.failed_paths.iter().any(|p| p == r"HKLM\SOFTWARE\Google"));
+    assert!(res.failed_paths.iter().any(|p| p == &vendor_dir));
+    assert!(res.failed_paths.iter().any(|p| p == r"C:\Windows\__GhostRefusedNonExistent_9999__.tmp"));
+    assert!(!temp_file.exists());
+    assert!(!temp_folder.exists());
+    assert!(unselected_file.is_file());
+
+    // Clean single deletion leaves failed_paths empty and succeeds
+    let clean_file = dir.path().join("clean_single.dat");
+    fs::write(&clean_file, vec![0x55; 512]).unwrap();
+    let ok_res = delete_leftovers(
+        &[make_leftover(LeftoverKind::File, &clean_file.to_string_lossy(), 512, true)],
+        false,
+        false,
+    );
+    assert!(ok_res.success);
+    assert_eq!(ok_res.items_processed, 1);
+    assert_eq!(ok_res.items_failed, 0);
+    assert_eq!(ok_res.bytes_freed, 512);
+    assert!(ok_res.failed_paths.is_empty());
+    assert!(!clean_file.exists());
+}
+
+#[test]
+fn test_elevated_leftover_delete_manifest_enforces_safelists_and_writes_result_json() {
+    let dir = TempDir::new().unwrap();
+    let temp_file = dir.path().join("elev_ok.dat");
+    fs::write(&temp_file, vec![0x11; 1024]).unwrap();
+
+    let temp_folder = dir.path().join("elev_ok_dir");
+    fs::create_dir_all(&temp_folder).unwrap();
+    fs::write(temp_folder.join("a.bin"), vec![0x22; 512]).unwrap();
+
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let vendor_dir = format!(r"{pf}\Google");
+
+    let manifest_items = vec![
+        make_leftover(LeftoverKind::RegistryKey, r"HKLM\SOFTWARE\Microsoft\Windows", 0, true),
+        make_leftover(LeftoverKind::RegistryKey, r"HKLM\SOFTWARE\Google", 0, true),
+        make_leftover(LeftoverKind::Folder, r"C:\Windows", 0, true),
+        make_leftover(LeftoverKind::Folder, &vendor_dir, 0, true),
+        make_leftover(LeftoverKind::File, &temp_file.to_string_lossy(), 1024, true),
+        make_leftover(LeftoverKind::Folder, &temp_folder.to_string_lossy(), 512, true),
+    ];
+
+    let manifest_path = dir.path().join("ghost_del_leftovers_test.json");
+    let result_path = elevated_result_path_for_manifest(&manifest_path);
+    let payload = serde_json::json!({
+        "items": manifest_items,
+        "send_to_recycle_bin": false,
+        "schedule_reboot_for_locked": false,
+    });
+    fs::write(&manifest_path, serde_json::to_string(&payload).unwrap()).unwrap();
+
+    let failures = run_elevated_leftover_delete_manifest(&manifest_path);
+    assert_eq!(failures, 4, "All 4 protected/vendor-root items must be refused");
+    assert!(!manifest_path.exists(), "Manifest file must always be removed");
+    assert!(result_path.is_file(), "Sibling result JSON must be written");
+
+    let res: OperationResult =
+        serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
+    assert!(!res.success);
+    assert_eq!(res.items_processed, 2);
+    assert_eq!(res.items_failed, 4);
+    assert_eq!(res.bytes_freed, 1536);
+    assert_eq!(res.failed_paths.len(), 4);
+    assert!(!temp_file.exists());
+    assert!(!temp_folder.exists());
+    assert!(registry_key_exists(r"HKLM\SOFTWARE\Microsoft\Windows"));
+
+    let _ = fs::remove_file(&result_path);
+
+    // Malformed manifest JSON must return exit code 1 and remove manifest
+    let bad_manifest = dir.path().join("bad_manifest.json");
+    fs::write(&bad_manifest, "{not valid json").unwrap();
+    assert_eq!(run_elevated_leftover_delete_manifest(&bad_manifest), 1);
+    assert!(!bad_manifest.exists());
+}
+
+#[test]
+fn test_direct_run_keys_hku_parsing_and_custom_exclusions_in_delete() {
+    // Direct Run/RunOnce keys allow explicit traced value deletion; subkeys & other MS keys stay blocked
+    assert!(is_direct_run_key(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"));
+    assert!(is_direct_run_key(r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"));
+    assert!(is_direct_run_key(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"));
+    assert!(!is_direct_run_key(r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\SubKey"));
+    assert!(!is_direct_run_key(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion"));
+
+    // HKLM\...\Run::<val> requires elevation; (Default) on Run must remain refused/false
+    assert!(leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryValue,
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run::TracedApp",
+        0,
+        true,
+    )));
+    assert!(!leftover_requires_elevation(&make_leftover(
+        LeftoverKind::RegistryValue,
+        r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run::(Default)",
+        0,
+        true,
+    )));
+
+    // HKU / HKEY_USERS parsing works
+    assert!(parse_registry_path(r"HKU\.DEFAULT\Software\Acme").is_some());
+    assert!(parse_registry_path(r"HKEY_USERS\.DEFAULT\Software\Acme").is_some());
+
+    // Custom exclusions are honored during delete_leftovers_with_exclusions
+    let dir = TempDir::new().unwrap();
+    let keep_dir = dir.path().join("KeepByExclusion");
+    fs::create_dir_all(&keep_dir).unwrap();
+    let keep_file = keep_dir.join("important.dat");
+    fs::write(&keep_file, vec![0x77; 256]).unwrap();
+
+    let remove_file = dir.path().join("removable.dat");
+    fs::write(&remove_file, vec![0x88; 256]).unwrap();
+
+    let items = vec![
+        make_leftover(LeftoverKind::File, &keep_file.to_string_lossy(), 256, true),
+        make_leftover(LeftoverKind::File, &remove_file.to_string_lossy(), 256, true),
+    ];
+    let excluded_dirs = vec![keep_dir.to_string_lossy().to_string()];
+    let res = delete_leftovers_with_exclusions(&items, false, false, &excluded_dirs, &[]);
+    assert!(!res.success);
+    assert_eq!(res.items_processed, 1);
+    assert_eq!(res.items_failed, 1);
+    assert_eq!(res.failed_paths, vec![keep_file.to_string_lossy().to_string()]);
+    assert!(keep_file.is_file(), "Custom-excluded file must never be deleted");
+    assert!(!remove_file.exists(), "Non-excluded file must be deleted");
 }

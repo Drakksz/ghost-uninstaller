@@ -1451,6 +1451,14 @@ impl Tr {
         self.pick("Close", "Fechar")
     }
 
+    pub fn deleting_leftovers(&self) -> &'static str {
+        self.pick("Deleting selected leftovers...", "Excluindo resíduos selecionados...")
+    }
+
+    pub fn leftovers_error_prefix(&self) -> &'static str {
+        self.pick("First error:", "Primeiro erro:")
+    }
+
     // -------------------------------------------------------------------------
     // Hunter Mode HUD
     // -------------------------------------------------------------------------
@@ -1614,6 +1622,58 @@ impl Tr {
                 format!("Remover {count} artefato(s) residual(is) selecionado(s) ({dest})?")
             }
         }
+    }
+
+    pub fn confirm_leftovers_body_detailed(
+        &self,
+        reg_count: usize,
+        fs_count: usize,
+        recycle_bin: bool,
+        needs_uac: bool,
+    ) -> String {
+        let mut msg = match (self.0, reg_count > 0, fs_count > 0, recycle_bin) {
+            (Language::En, true, false, _) => format!(
+                "Delete {reg_count} selected registry item(s)?\n\nRegistry entries do not use the Recycle Bin. A safety .reg backup is created automatically when enabled."
+            ),
+            (Language::PtBr, true, false, _) => format!(
+                "Excluir {reg_count} item(ns) do Registro selecionado(s)?\n\nEntradas do Registro não vão para a Lixeira. Um backup .reg de segurança é criado automaticamente quando ativado."
+            ),
+            (Language::En, false, true, true) => {
+                format!("Move {fs_count} selected file(s)/folder(s) to the Windows Recycle Bin?")
+            }
+            (Language::PtBr, false, true, true) => {
+                format!("Mover {fs_count} arquivo(s)/pasta(s) selecionado(s) para a Lixeira do Windows?")
+            }
+            (Language::En, false, true, false) => format!(
+                "Permanently delete {fs_count} selected file(s)/folder(s)?\n\nThis action CANNOT be undone."
+            ),
+            (Language::PtBr, false, true, false) => format!(
+                "Excluir permanentemente {fs_count} arquivo(s)/pasta(s) selecionado(s)?\n\nEsta ação NÃO pode ser desfeita."
+            ),
+            (Language::En, true, true, true) => format!(
+                "Delete {reg_count} registry item(s) and move {fs_count} file(s)/folder(s) to the Windows Recycle Bin?\n\nRegistry entries do not use the Recycle Bin (automatic .reg backup runs when enabled)."
+            ),
+            (Language::PtBr, true, true, true) => format!(
+                "Excluir {reg_count} item(ns) do Registro e mover {fs_count} arquivo(s)/pasta(s) para a Lixeira do Windows?\n\nItens do Registro não usam a Lixeira (backup .reg automático quando ativado)."
+            ),
+            (Language::En, true, true, false) => format!(
+                "Permanently delete {reg_count} registry item(s) and {fs_count} file(s)/folder(s)?\n\nThis action CANNOT be undone (automatic .reg backup runs when enabled)."
+            ),
+            (Language::PtBr, true, true, false) => format!(
+                "Excluir permanentemente {reg_count} item(ns) do Registro e {fs_count} arquivo(s)/pasta(s)?\n\nEsta ação NÃO pode ser desfeita (backup .reg automático quando ativado)."
+            ),
+            (Language::En, false, false, _) => "No leftover items selected.".to_string(),
+            (Language::PtBr, false, false, _) => "Nenhum resíduo selecionado.".to_string(),
+        };
+
+        if needs_uac {
+            msg.push_str(self.pick(
+                "\n\nNote: Running as standard user — Windows UAC administrator approval may be requested for HKLM or Program Files items.",
+                "\n\nAviso: Executando como usuário padrão — o Windows poderá solicitar aprovação de administrador (UAC) para itens em HKLM ou Arquivos de Programas.",
+            ));
+        }
+
+        msg
     }
 
     pub fn confirm_evidence_title(&self) -> &'static str {

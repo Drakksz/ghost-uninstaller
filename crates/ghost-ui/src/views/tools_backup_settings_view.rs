@@ -464,8 +464,7 @@ pub fn show_settings(app: &mut GhostApp, ui: &mut Ui) {
                 if app.available_update.is_some() {
                     ui.add_enabled_ui(!app.update_downloading, |ui| {
                         if theme::violet_icon_button(ui, IconKind::QuickBolt, tr.updates_btn_install()).clicked() {
-                            app.update_modal_open = true;
-                            app.update_modal_opened_at = ui.ctx().input(|i| i.time);
+                            app.open_update_modal(ui.ctx().input(|i| i.time));
                         }
                     });
                 }

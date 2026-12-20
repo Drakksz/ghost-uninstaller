@@ -24,6 +24,15 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code as i32);
     }
 
+    // Headless elevated helper mode for deleting validated leftover artifacts on demand via UAC
+    if args.first().is_some_and(|a| a == "--elevated-delete-leftovers") {
+        let code = args
+            .get(1)
+            .map(|p| ghost_core::leftovers::run_elevated_leftover_delete_manifest(std::path::Path::new(p)))
+            .unwrap_or(1);
+        std::process::exit(code as i32);
+    }
+
     let icon = Arc::new(egui::IconData {
         rgba: GHOST_ICON_RGBA.to_vec(),
         width: 64,

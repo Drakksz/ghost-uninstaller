@@ -1,16 +1,19 @@
 use crate::models::{
-    format_bytes, ConfidenceLevel, InstalledProgram, LeftoverItem, LeftoverKind, OperationResult,
-    ScanMode,
+    format_bytes, short_id, ConfidenceLevel, InstalledProgram, LeftoverItem, LeftoverKind,
+    OperationResult, ScanMode,
 };
 use crate::win32;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
 use winreg::enums::{
-    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE,
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ,
+    KEY_WOW64_64KEY, KEY_WRITE,
 };
 use winreg::RegKey;
 
@@ -79,27 +82,86 @@ pub struct ScanContext {
     pub custom_excluded_registry: Vec<String>,
 }
 
+fn is_shared_browser_install_dir(install_location: &str) -> bool {
+    let ll = install_location
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase();
+    const BROWSER_APP_DIRS: &[&str] = &[
+        r"\google\chrome\application",
+        r"\microsoft\edge\application",
+        r"\brave-browser\application",
+        r"\vivaldi\application",
+    ];
+    BROWSER_APP_DIRS
+        .iter()
+        .any(|d| ll.ends_with(d) || ll.contains(&format!(r"{d}\")))
+}
+
+fn is_host_browser_installer_command(ul: &str) -> bool {
+    let has_setup_uninstall = ul.contains("setup.exe") && ul.contains("--uninstall");
+    let has_msiexec = ul.contains("msiexec");
+    has_setup_uninstall || has_msiexec
+}
+
+fn is_host_browser_display_name(program_name: &str) -> bool {
+    let nl = program_name.trim().to_lowercase();
+    matches!(
+        nl.as_str(),
+        "google chrome"
+            | "google chrome beta"
+            | "google chrome dev"
+            | "google chrome canary"
+            | "microsoft edge"
+            | "microsoft edge beta"
+            | "microsoft edge dev"
+            | "microsoft edge canary"
+            | "microsoft edge webview2 runtime"
+            | "brave"
+            | "brave browser"
+            | "vivaldi"
+    )
+}
+
 /// Detect whether an app entry is a Chromium/Edge PWA shortcut (e.g., Chrome "Gemini" web app)
 /// whose `InstallLocation` belongs to the host browser rather than a standalone installation.
+///
+/// Real host browsers (Microsoft Edge, Google Chrome, Brave, Vivaldi) have `setup.exe --uninstall`
+/// or `msiexec` without `--uninstall-app-id=` / `*_proxy.exe` and MUST return `false`.
 pub fn is_browser_web_app(uninstall_string: Option<&str>, install_location: Option<&str>) -> bool {
-    if let Some(u) = uninstall_string {
-        let ul = u.to_lowercase();
+    is_browser_web_app_for_program("", uninstall_string, install_location)
+}
+
+/// Program-name-aware variant of [`is_browser_web_app`], ensuring real host browser entries
+/// return `false` even if `uninstall_string` is absent while still shielding shared browser
+/// directories whenever scanning PWAs or unknown entries.
+pub fn is_browser_web_app_for_program(
+    program_name: &str,
+    uninstall_string: Option<&str>,
+    install_location: Option<&str>,
+) -> bool {
+    let ul = uninstall_string
+        .map(|u| u.trim().replace('/', "\\").to_lowercase())
+        .unwrap_or_default();
+
+    if !ul.is_empty() {
         if ul.contains("--uninstall-app-id=")
             || ul.contains("chrome_proxy.exe")
             || ul.contains("msedge_proxy.exe")
             || ul.contains("brave_proxy.exe")
+            || ul.contains("vivaldi_proxy.exe")
         {
             return true;
         }
+        if is_host_browser_installer_command(&ul) {
+            return false;
+        }
     }
+
     if let Some(loc) = install_location {
-        let ll = loc.to_lowercase();
-        if ll.contains(r"\google\chrome\application")
-            || ll.contains(r"\microsoft\edge\application")
-            || ll.contains(r"\brave-browser\application")
-            || ll.contains(r"\vivaldi\application")
-        {
-            return true;
+        if is_shared_browser_install_dir(loc) {
+            return !is_host_browser_display_name(program_name);
         }
     }
     false
@@ -210,7 +272,11 @@ pub fn scan_leftovers_with_context(ctx: &ScanContext) -> Vec<LeftoverItem> {
     let mut results = Vec::new();
     let mut seen = HashSet::new();
 
-    let is_pwa = is_browser_web_app(ctx.uninstall_string.as_deref(), ctx.install_location.as_deref());
+    let is_pwa = is_browser_web_app_for_program(
+        &ctx.program_name,
+        ctx.uninstall_string.as_deref(),
+        ctx.install_location.as_deref(),
+    );
     let pwa_id = extract_pwa_app_id(ctx.uninstall_string.as_deref());
 
     // Build peer-app exclusion index: NEVER delete any folder or registry key owned by or parent of
@@ -219,20 +285,25 @@ pub fn scan_leftovers_with_context(ctx: &ScanContext) -> Vec<LeftoverItem> {
     let target_reg_l = ctx
         .registry_key_path
         .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+        .map(normalize_registry_hive)
+        .unwrap_or_default();
 
     let peer_folders: Vec<String> = ctx
         .other_installed_programs
         .iter()
         .filter(|p| {
             p.display_name.trim().to_lowercase() != target_name_l
-                && (target_reg_l.is_empty() || p.registry_key_path.to_lowercase() != target_reg_l)
+                && (target_reg_l.is_empty()
+                    || normalize_registry_hive(&p.registry_key_path) != target_reg_l)
+                && !is_browser_web_app_for_program(
+                    &p.display_name,
+                    Some(p.uninstall_string.as_str()),
+                    Some(p.install_location.as_str()),
+                )
         })
         .filter_map(|p| {
-            let loc = p.install_location.trim().trim_end_matches(['\\', '/']);
-            if loc.len() > 3 { Some(loc.to_lowercase()) } else { None }
+            let loc = normalize_fs_path_str(&p.install_location);
+            if loc.len() > 3 { Some(loc) } else { None }
         })
         .collect();
 
@@ -241,9 +312,10 @@ pub fn scan_leftovers_with_context(ctx: &ScanContext) -> Vec<LeftoverItem> {
         .iter()
         .filter(|p| {
             p.display_name.trim().to_lowercase() != target_name_l
-                && (target_reg_l.is_empty() || p.registry_key_path.to_lowercase() != target_reg_l)
+                && (target_reg_l.is_empty()
+                    || normalize_registry_hive(&p.registry_key_path) != target_reg_l)
         })
-        .map(|p| p.registry_key_path.to_lowercase())
+        .map(|p| normalize_registry_hive(&p.registry_key_path))
         .collect();
 
     let tokens = extract_search_tokens(
@@ -261,10 +333,13 @@ pub fn scan_leftovers_with_context(ctx: &ScanContext) -> Vec<LeftoverItem> {
 
     // 1. Original uninstall registry key (if still present after built-in uninstaller)
     if let Some(ref reg_path) = ctx.registry_key_path {
-        if !reg_path.is_empty() && registry_key_exists(reg_path) && seen.insert(reg_path.to_lowercase()) {
+        if !reg_path.trim().is_empty()
+            && registry_key_exists(reg_path)
+            && seen.insert(reg_seen_key(reg_path))
+        {
             results.push(LeftoverItem {
                 kind: LeftoverKind::RegistryKey,
-                path: reg_path.clone(),
+                path: reg_path.trim().to_string(),
                 detail: "Residual Uninstall registry entry".into(),
                 size_bytes: 0,
                 confidence: ConfidenceLevel::High,
@@ -279,17 +354,18 @@ pub fn scan_leftovers_with_context(ctx: &ScanContext) -> Vec<LeftoverItem> {
     // 2. Original install location (ONLY if NOT a browser PWA and NOT shared with another installed app!)
     if !is_pwa {
         if let Some(ref loc) = ctx.install_location {
-            let p = Path::new(loc);
-            if !loc.is_empty()
+            let trimmed_loc = loc.trim();
+            let p = Path::new(trimmed_loc);
+            if !trimmed_loc.is_empty()
                 && p.is_dir()
                 && !is_protected_folder_path(p, &ctx.custom_excluded_folders)
                 && !is_vendor_root_folder(p)
-                && !collides_with_peer_folder(loc, &peer_folders)
-                && seen.insert(loc.to_lowercase())
+                && !collides_with_peer_folder(trimmed_loc, &peer_folders)
+                && seen.insert(fs_seen_key(trimmed_loc))
             {
                 results.push(LeftoverItem {
                     kind: LeftoverKind::Folder,
-                    path: loc.clone(),
+                    path: trimmed_loc.to_string(),
                     detail: "Residual installation directory".into(),
                     size_bytes: compute_dir_size_bounded(p),
                     confidence: ConfidenceLevel::High,
@@ -308,22 +384,24 @@ pub fn scan_leftovers_with_context(ctx: &ScanContext) -> Vec<LeftoverItem> {
             scan_pwa_web_application_dirs(id, &mut seen, &mut results);
         }
         // Also scan Start Menu & Desktop shortcuts matching exact PWA name
-        for shortcut_root in build_shortcut_roots() {
-            if shortcut_root.is_dir() {
-                scan_dir_root(
-                    &shortcut_root,
-                    3,
-                    &primary_tokens,
-                    ConfidenceLevel::High,
-                    ctx.mode,
-                    &ctx.custom_excluded_folders,
-                    &peer_folders,
-                    &mut seen,
-                    &mut results,
-                );
+        if !primary_tokens.is_empty() {
+            for shortcut_root in build_shortcut_roots() {
+                if shortcut_root.is_dir() {
+                    scan_dir_root(
+                        &shortcut_root,
+                        3,
+                        &primary_tokens,
+                        ConfidenceLevel::High,
+                        ctx.mode,
+                        &ctx.custom_excluded_folders,
+                        &peer_folders,
+                        &mut seen,
+                        &mut results,
+                    );
+                }
             }
         }
-    } else {
+    } else if !primary_tokens.is_empty() {
         // 4. Standard Win32/MSI Filesystem scan
         for (root, max_depth, conf) in build_fs_roots(ctx.mode, ctx.publisher.as_deref()) {
             if !root.is_dir() {
@@ -396,6 +474,7 @@ fn scan_pwa_web_application_dirs(
         PathBuf::from(&local).join(r"Google\Chrome\User Data"),
         PathBuf::from(&local).join(r"Microsoft\Edge\User Data"),
         PathBuf::from(&local).join(r"BraveSoftware\Brave-Browser\User Data"),
+        PathBuf::from(&local).join(r"Vivaldi\User Data"),
     ];
     let target_folder_name = format!("_crx_{app_id}");
 
@@ -409,7 +488,7 @@ fn scan_pwa_web_application_dirs(
             let web_app_dir = p.join("Web Applications").join(&target_folder_name);
             if web_app_dir.is_dir() {
                 let pstr = web_app_dir.to_string_lossy().to_string();
-                if seen.insert(pstr.to_lowercase()) {
+                if seen.insert(fs_seen_key(&pstr)) {
                     results.push(LeftoverItem {
                         kind: LeftoverKind::Folder,
                         path: pstr,
@@ -427,15 +506,281 @@ fn scan_pwa_web_application_dirs(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ElevatedLeftoverDeleteManifest {
+    items: Vec<LeftoverItem>,
+    send_to_recycle_bin: bool,
+    schedule_reboot_for_locked: bool,
+    #[serde(default)]
+    excluded_folders: Vec<String>,
+    #[serde(default)]
+    excluded_registry: Vec<String>,
+}
+
+fn is_elevated_registry_path(full_path: &str) -> bool {
+    let norm = normalize_registry_hive(full_path);
+    norm.starts_with(r"hklm\") || norm.starts_with(r"hkcr\")
+}
+
+fn is_machine_protected_dir(path: &Path) -> bool {
+    let norm = normalize_fs_path_str(&path.to_string_lossy());
+    const MACHINE_VARS: &[&str] = &[
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "PROGRAMDATA",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+    ];
+    MACHINE_VARS.iter().any(|var| {
+        std::env::var(var)
+            .ok()
+            .map(|v| normalize_fs_path_str(&v))
+            .is_some_and(|v| !v.is_empty() && norm.starts_with(&format!(r"{v}\")))
+    })
+}
+
+fn is_user_writable_dir(path: &Path) -> bool {
+    let norm = normalize_fs_path_str(&path.to_string_lossy());
+    let temp = normalize_fs_path_str(&std::env::temp_dir().to_string_lossy());
+    if !temp.is_empty() && norm.starts_with(&format!(r"{temp}\")) {
+        return true;
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let v = normalize_fs_path_str(&profile);
+        if !v.is_empty() && norm.starts_with(&format!(r"{v}\")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `item` is permitted by safelists and targets a machine-wide registry hive
+/// (`HKLM`/`HKCR`) or directory (`Program Files`, `Program Files (x86)`, `ProgramData`,
+/// `Common Files`) that typically requires Administrator (UAC) elevation to delete.
+pub fn leftover_requires_elevation(item: &LeftoverItem) -> bool {
+    match item.kind {
+        LeftoverKind::RegistryKey => {
+            if !is_direct_uninstall_entry(&item.path)
+                && (is_protected_registry_path(&item.path, &[]) || is_vendor_root_reg_path(&item.path))
+            {
+                return false;
+            }
+            is_elevated_registry_path(&item.path)
+        }
+        LeftoverKind::RegistryValue => {
+            let Some((key_part, raw_val_name)) = item.path.rsplit_once("::") else {
+                return false;
+            };
+            if !is_allowed_direct_run_value(key_part, raw_val_name)
+                && is_protected_registry_path(key_part, &[])
+            {
+                return false;
+            }
+            is_elevated_registry_path(key_part)
+        }
+        LeftoverKind::File => {
+            let p = Path::new(&item.path);
+            if is_protected_folder_path(p, &[]) {
+                return false;
+            }
+            is_machine_protected_dir(p)
+        }
+        LeftoverKind::Folder => {
+            let p = Path::new(&item.path);
+            if is_protected_folder_path(p, &[]) || is_vendor_root_folder(p) {
+                return false;
+            }
+            is_machine_protected_dir(p)
+        }
+    }
+}
+
+/// Sibling JSON result path written by `--elevated-delete-leftovers` for a given manifest path.
+/// Deriving the output path from the CLI argument prevents crafted manifests from targeting
+/// arbitrary paths and works even under over-the-shoulder UAC elevation with a different `%TEMP%`.
+pub fn elevated_result_path_for_manifest(manifest_path: &Path) -> PathBuf {
+    let mut s = manifest_path.as_os_str().to_os_string();
+    s.push(".result.json");
+    PathBuf::from(s)
+}
+
+fn record_leftover_failure(result: &mut OperationResult, path: &str, error: String) {
+    result.items_failed += 1;
+    result.errors.push(error);
+    result.failed_paths.push(path.to_string());
+}
+
+fn format_leftover_summary(result: &OperationResult, uac_error: Option<&str>) -> String {
+    format!(
+        "Removed {} item(s), freed {}{}{}{}.",
+        result.items_processed,
+        format_bytes(result.bytes_freed),
+        if result.scheduled_for_reboot > 0 {
+            format!(", {} scheduled on reboot", result.scheduled_for_reboot)
+        } else {
+            String::new()
+        },
+        if result.items_failed > 0 {
+            format!(", {} failed", result.items_failed)
+        } else {
+            String::new()
+        },
+        if let Some(err) = uac_error {
+            format!(" ({err})")
+        } else {
+            String::new()
+        }
+    )
+}
+
+fn run_elevated_leftovers_helper(
+    items: &[LeftoverItem],
+    send_to_recycle_bin: bool,
+    schedule_reboot_for_locked: bool,
+    custom_excluded_folders: &[String],
+    custom_excluded_registry: &[String],
+) -> Result<OperationResult, String> {
+    let manifest_path = std::env::temp_dir().join(format!("ghost_del_leftovers_{}.json", short_id()));
+    let result_path = elevated_result_path_for_manifest(&manifest_path);
+    let manifest = ElevatedLeftoverDeleteManifest {
+        items: items.to_vec(),
+        send_to_recycle_bin,
+        schedule_reboot_for_locked,
+        excluded_folders: custom_excluded_folders.to_vec(),
+        excluded_registry: custom_excluded_registry.to_vec(),
+    };
+    let payload = serde_json::to_string(&manifest)
+        .map_err(|e| format!("Could not serialize elevated leftover manifest: {e}"))?;
+    fs::write(&manifest_path, payload)
+        .map_err(|e| format!("Could not write elevated leftover manifest: {e}"))?;
+
+    let args = format!("--elevated-delete-leftovers \"{}\"", manifest_path.display());
+    let wait_res = win32::run_self_elevated_and_wait(&args);
+    let _ = fs::remove_file(&manifest_path);
+
+    let exit_code = match wait_res {
+        Ok(code) => code,
+        Err(err) => {
+            let _ = fs::remove_file(&result_path);
+            return Err(err);
+        }
+    };
+
+    let parsed = fs::read_to_string(&result_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<OperationResult>(&raw).ok());
+    let _ = fs::remove_file(&result_path);
+
+    if let Some(res) = parsed {
+        Ok(res)
+    } else if exit_code == 0 {
+        let mut fallback = OperationResult {
+            success: true,
+            ..Default::default()
+        };
+        for item in items {
+            let still_present = match item.kind {
+                LeftoverKind::RegistryKey => registry_key_exists(&item.path),
+                LeftoverKind::RegistryValue => registry_value_exists(&item.path),
+                LeftoverKind::File | LeftoverKind::Folder => Path::new(&item.path).exists(),
+            };
+            if still_present {
+                record_leftover_failure(
+                    &mut fallback,
+                    &item.path,
+                    format!("Could not verify deletion of: {}", item.path),
+                );
+            } else {
+                fallback.items_processed += 1;
+                fallback.bytes_freed += item.size_bytes;
+            }
+        }
+        fallback.success = fallback.items_failed == 0;
+        fallback.message = format_leftover_summary(&fallback, None);
+        Ok(fallback)
+    } else {
+        Err(format!("Elevated leftover helper exited with code {exit_code}."))
+    }
+}
+
+/// Headless elevated worker invoked with `--elevated-delete-leftovers <manifest.json>`.
+/// Re-validates every single item against built-in safelists without ever spawning UAC again,
+/// removes `manifest_path`, writes the resulting `OperationResult` JSON next to it, and returns
+/// `0` when all items succeeded or the failure count otherwise.
+pub fn run_elevated_leftover_delete_manifest(manifest_path: &Path) -> u32 {
+    let raw = match fs::read_to_string(manifest_path) {
+        Ok(content) => content,
+        Err(_) => {
+            let _ = fs::remove_file(manifest_path);
+            return 1;
+        }
+    };
+    let _ = fs::remove_file(manifest_path);
+
+    let manifest: ElevatedLeftoverDeleteManifest =
+        match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+            Ok(m) => m,
+            Err(_) => return 1,
+        };
+
+    let res = delete_leftovers_inner(
+        &manifest.items,
+        manifest.send_to_recycle_bin,
+        manifest.schedule_reboot_for_locked,
+        &manifest.excluded_folders,
+        &manifest.excluded_registry,
+        false,
+    );
+
+    let result_path = elevated_result_path_for_manifest(manifest_path);
+    if let Ok(json) = serde_json::to_string_pretty(&res) {
+        let _ = fs::write(&result_path, json);
+    }
+
+    res.items_failed.min(u32::MAX as usize) as u32
+}
+
 pub fn delete_leftovers(
     items: &[LeftoverItem],
     send_to_recycle_bin: bool,
     schedule_reboot_for_locked: bool,
 ) -> OperationResult {
+    delete_leftovers_inner(items, send_to_recycle_bin, schedule_reboot_for_locked, &[], &[], true)
+}
+
+pub fn delete_leftovers_with_exclusions(
+    items: &[LeftoverItem],
+    send_to_recycle_bin: bool,
+    schedule_reboot_for_locked: bool,
+    custom_excluded_folders: &[String],
+    custom_excluded_registry: &[String],
+) -> OperationResult {
+    delete_leftovers_inner(
+        items,
+        send_to_recycle_bin,
+        schedule_reboot_for_locked,
+        custom_excluded_folders,
+        custom_excluded_registry,
+        true,
+    )
+}
+
+fn delete_leftovers_inner(
+    items: &[LeftoverItem],
+    send_to_recycle_bin: bool,
+    schedule_reboot_for_locked: bool,
+    custom_excluded_folders: &[String],
+    custom_excluded_registry: &[String],
+    allow_uac_elevation: bool,
+) -> OperationResult {
     let mut result = OperationResult {
         success: true,
         ..Default::default()
     };
+
+    let is_admin = win32::is_administrator();
+    let mut pending_elevated: Vec<LeftoverItem> = Vec::new();
 
     let mut selected: Vec<&LeftoverItem> = items.iter().filter(|i| i.selected).collect();
     selected.sort_by(|a, b| {
@@ -453,106 +798,204 @@ pub fn delete_leftovers(
     for item in selected {
         match item.kind {
             LeftoverKind::RegistryKey => {
-                if !is_direct_uninstall_entry(&item.path)
-                    && (is_protected_registry_path(&item.path, &[]) || is_vendor_root_reg_path(&item.path))
+                if parse_registry_path(&item.path).is_none()
+                    || matches_custom_reg_exclusion(&item.path, custom_excluded_registry)
+                    || (!is_direct_uninstall_entry(&item.path)
+                        && (is_protected_registry_path(&item.path, &[])
+                            || is_vendor_root_reg_path(&item.path)))
                 {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Refused protected registry key: {}", item.path));
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Refused protected registry key: {}", item.path),
+                    );
                     continue;
                 }
                 if delete_registry_key(&item.path) {
                     result.items_processed += 1;
+                } else if allow_uac_elevation && !is_admin && leftover_requires_elevation(item) {
+                    pending_elevated.push(item.clone());
                 } else {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Could not delete registry key: {}", item.path));
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Could not delete registry key: {}", item.path),
+                    );
                 }
             }
             LeftoverKind::RegistryValue => {
-                let key_part = item.path.rsplit_once("::").map(|(k, _)| k).unwrap_or(&item.path);
-                if is_protected_registry_path(key_part, &[]) {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Refused protected registry value: {}", item.path));
+                let Some((key_part, raw_val_name)) = item.path.rsplit_once("::") else {
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Refused invalid registry value path: {}", item.path),
+                    );
+                    continue;
+                };
+                if parse_registry_path(key_part).is_none()
+                    || matches_custom_reg_exclusion(key_part, custom_excluded_registry)
+                    || matches_custom_reg_exclusion(&item.path, custom_excluded_registry)
+                    || (!is_allowed_direct_run_value(key_part, raw_val_name)
+                        && is_protected_registry_path(key_part, &[]))
+                {
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Refused protected registry value: {}", item.path),
+                    );
                     continue;
                 }
                 if delete_registry_value(&item.path) {
                     result.items_processed += 1;
+                } else if allow_uac_elevation && !is_admin && leftover_requires_elevation(item) {
+                    pending_elevated.push(item.clone());
                 } else {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Could not delete registry value: {}", item.path));
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Could not delete registry value: {}", item.path),
+                    );
                 }
             }
             LeftoverKind::File => {
                 let p = Path::new(&item.path);
+                if is_protected_folder_path(p, custom_excluded_folders) {
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Refused protected file: {}", item.path),
+                    );
+                    continue;
+                }
                 if !p.exists() {
                     result.items_processed += 1;
                     continue;
                 }
-                if is_protected_folder_path(p, &[]) {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Refused protected file: {}", item.path));
-                    continue;
-                }
-                if try_delete_path(p, false, send_to_recycle_bin) {
-                    result.items_processed += 1;
-                    result.bytes_freed += item.size_bytes;
-                } else if schedule_reboot_for_locked && win32::schedule_delete_on_reboot(&item.path) {
-                    result.scheduled_for_reboot += 1;
-                } else {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Could not delete file: {}", item.path));
+                match try_delete_path_checked(p, false, send_to_recycle_bin) {
+                    Ok(()) => {
+                        result.items_processed += 1;
+                        result.bytes_freed += item.size_bytes;
+                    }
+                    Err(err_kind) => {
+                        let needs_elev = !item.is_locked
+                            && (leftover_requires_elevation(item)
+                                || (err_kind == Some(io::ErrorKind::PermissionDenied)
+                                    && !is_user_writable_dir(p)));
+                        if allow_uac_elevation && !is_admin && needs_elev {
+                            pending_elevated.push(item.clone());
+                        } else if schedule_reboot_for_locked
+                            && win32::schedule_delete_on_reboot(&item.path)
+                        {
+                            result.scheduled_for_reboot += 1;
+                        } else {
+                            record_leftover_failure(
+                                &mut result,
+                                &item.path,
+                                format!("Could not delete file: {}", item.path),
+                            );
+                        }
+                    }
                 }
             }
             LeftoverKind::Folder => {
                 let p = Path::new(&item.path);
+                if is_protected_folder_path(p, custom_excluded_folders) || is_vendor_root_folder(p) {
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Refused protected folder: {}", item.path),
+                    );
+                    continue;
+                }
                 if !p.exists() {
                     result.items_processed += 1;
                     continue;
                 }
-                if is_protected_folder_path(p, &[]) || is_vendor_root_folder(p) {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Refused protected folder: {}", item.path));
-                    continue;
+                match try_delete_path_checked(p, true, send_to_recycle_bin) {
+                    Ok(()) => {
+                        result.items_processed += 1;
+                        result.bytes_freed += item.size_bytes;
+                    }
+                    Err(err_kind) => {
+                        let needs_elev = !item.is_locked
+                            && (leftover_requires_elevation(item)
+                                || (err_kind == Some(io::ErrorKind::PermissionDenied)
+                                    && !is_user_writable_dir(p)));
+                        if allow_uac_elevation && !is_admin && needs_elev {
+                            pending_elevated.push(item.clone());
+                        } else if schedule_reboot_for_locked
+                            && win32::schedule_delete_on_reboot(&item.path)
+                        {
+                            result.scheduled_for_reboot += 1;
+                        } else {
+                            record_leftover_failure(
+                                &mut result,
+                                &item.path,
+                                format!("Could not delete folder: {}", item.path),
+                            );
+                        }
+                    }
                 }
-                if try_delete_path(p, true, send_to_recycle_bin) {
-                    result.items_processed += 1;
-                    result.bytes_freed += item.size_bytes;
-                } else if schedule_reboot_for_locked && win32::schedule_delete_on_reboot(&item.path) {
-                    result.scheduled_for_reboot += 1;
-                } else {
-                    result.items_failed += 1;
-                    result.errors.push(format!("Could not delete folder: {}", item.path));
+            }
+        }
+    }
+
+    let mut uac_error: Option<String> = None;
+    if !pending_elevated.is_empty() {
+        match run_elevated_leftovers_helper(
+            &pending_elevated,
+            send_to_recycle_bin,
+            schedule_reboot_for_locked,
+            custom_excluded_folders,
+            custom_excluded_registry,
+        ) {
+            Ok(elev_res) => {
+                result.items_processed += elev_res.items_processed;
+                result.items_failed += elev_res.items_failed;
+                result.scheduled_for_reboot += elev_res.scheduled_for_reboot;
+                result.bytes_freed += elev_res.bytes_freed;
+                result.errors.extend(elev_res.errors);
+                result.failed_paths.extend(elev_res.failed_paths);
+            }
+            Err(err) => {
+                for item in pending_elevated {
+                    record_leftover_failure(
+                        &mut result,
+                        &item.path,
+                        format!("Could not delete {} ({err}): {}", item.kind.label(), item.path),
+                    );
                 }
+                uac_error = Some(err);
             }
         }
     }
 
     result.success = result.items_failed == 0;
-    result.message = format!(
-        "Removed {} item(s), freed {}{}{}.",
-        result.items_processed,
-        format_bytes(result.bytes_freed),
-        if result.scheduled_for_reboot > 0 {
-            format!(", {} scheduled on reboot", result.scheduled_for_reboot)
-        } else {
-            String::new()
-        },
-        if result.items_failed > 0 {
-            format!(", {} failed", result.items_failed)
-        } else {
-            String::new()
-        }
-    );
+    result.message = format_leftover_summary(&result, uac_error.as_deref());
     result
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
 pub fn try_delete_path(path: &Path, is_folder: bool, send_to_recycle_bin: bool) -> bool {
-    if send_to_recycle_bin && win32::send_to_recycle_bin(&path.to_string_lossy()) {
-        return true;
+    try_delete_path_checked(path, is_folder, send_to_recycle_bin).is_ok()
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn try_delete_path_checked(
+    path: &Path,
+    is_folder: bool,
+    send_to_recycle_bin: bool,
+) -> Result<(), Option<io::ErrorKind>> {
+    if send_to_recycle_bin {
+        let raw = path.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        if win32::send_to_recycle_bin(clean) {
+            return Ok(());
+        }
     }
-    if is_folder {
+    let res = if is_folder {
         clear_readonly_recursive(path);
-        fs::remove_dir_all(path).is_ok()
+        fs::remove_dir_all(path)
     } else {
         if let Ok(meta) = fs::metadata(path) {
             let mut perms = meta.permissions();
@@ -561,7 +1004,12 @@ pub fn try_delete_path(path: &Path, is_folder: bool, send_to_recycle_bin: bool) 
                 let _ = fs::set_permissions(path, perms);
             }
         }
-        fs::remove_file(path).is_ok()
+        fs::remove_file(path)
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.exists() => Ok(()),
+        Err(e) => Err(Some(e.kind())),
     }
 }
 
@@ -629,7 +1077,7 @@ fn scan_dir_root(
                 if !is_protected && !is_vendor_dir && !collides_peer {
                     if let Some(match_conf) = match_quality(&name, tokens, mode) {
                         let effective_conf = match_conf.max(conf); // Enum High < Medium < Low
-                        if seen.insert(pstr.to_lowercase()) {
+                        if seen.insert(fs_seen_key(&pstr)) {
                             results.push(LeftoverItem {
                                 kind: LeftoverKind::Folder,
                                 path: pstr,
@@ -671,7 +1119,7 @@ fn scan_dir_root(
                     .unwrap_or_default();
                 if let Some(match_conf) = match_quality(&stem, tokens, if is_shortcut_root { ScanMode::Moderate } else { mode }) {
                     let pstr = path.to_string_lossy().to_string();
-                    if !is_protected_folder_path(&path, excluded) && seen.insert(pstr.to_lowercase()) {
+                    if !is_protected_folder_path(&path, excluded) && seen.insert(fs_seen_key(&pstr)) {
                         let len = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                         let effective_conf = match_conf.max(conf);
                         results.push(LeftoverItem {
@@ -761,14 +1209,15 @@ fn scan_reg_root(
             }
             let name_l = name.to_lowercase();
             let is_vendor_key = MULTI_PRODUCT_VENDORS.contains(&name_l.as_str());
+            let child_norm = normalize_registry_hive(&child_path);
             let collides_peer = peer_reg_keys
                 .iter()
-                .any(|pr| pr == &child_path.to_lowercase() || pr.starts_with(&format!(r"{}\", child_path.to_lowercase())));
+                .any(|pr| pr == &child_norm || pr.starts_with(&format!(r"{child_norm}\")));
 
             if !is_vendor_key && !collides_peer {
                 if let Some(match_conf) = match_quality(&name, tokens, mode) {
                     let effective_conf = match_conf.max(conf);
-                    if seen.insert(child_path.to_lowercase()) {
+                    if seen.insert(reg_seen_key(&child_path)) {
                         results.push(LeftoverItem {
                             kind: LeftoverKind::RegistryKey,
                             path: child_path,
@@ -1035,12 +1484,20 @@ pub fn is_vendor_root_reg_path(full_path: &str) -> bool {
 }
 
 fn collides_with_peer_folder(candidate: &str, peer_folders: &[String]) -> bool {
-    let norm = candidate.trim_end_matches(['\\', '/']).to_lowercase();
+    let norm = normalize_fs_path_str(candidate);
     let norm_prefix = format!(r"{norm}\");
     peer_folders.iter().any(|peer| {
         // Candidate IS a peer app's folder, OR candidate is a PARENT of a peer app's folder (e.g. C:\Program Files\Google)!
         peer == &norm || peer.starts_with(&norm_prefix)
     })
+}
+
+fn fs_seen_key(path: &str) -> String {
+    format!("fs:{}", normalize_fs_path_str(path))
+}
+
+fn reg_seen_key(path: &str) -> String {
+    format!("reg:{}", normalize_registry_hive(path))
 }
 
 fn normalize_fs_path_str(raw: &str) -> String {
@@ -1123,7 +1580,34 @@ pub fn is_direct_uninstall_entry(full_path: &str) -> bool {
     ];
     UNINSTALL_PREFIXES.iter().any(|prefix| {
         norm.strip_prefix(prefix)
-            .is_some_and(|leaf| !leaf.is_empty() && !leaf.contains('\\'))
+            .is_some_and(|leaf| !leaf.trim().is_empty() && !leaf.contains('\\'))
+    })
+}
+
+/// Returns `true` when `full_path` is one of the standard Windows startup `Run` / `RunOnce`
+/// keys (never a subkey), allowing explicit deletion of individual traced startup values.
+pub fn is_direct_run_key(full_path: &str) -> bool {
+    let norm = normalize_registry_hive(full_path);
+    matches!(
+        norm.as_str(),
+        r"hkcu\software\microsoft\windows\currentversion\run"
+            | r"hkcu\software\microsoft\windows\currentversion\runonce"
+            | r"hklm\software\microsoft\windows\currentversion\run"
+            | r"hklm\software\microsoft\windows\currentversion\runonce"
+            | r"hklm\software\wow6432node\microsoft\windows\currentversion\run"
+            | r"hklm\software\wow6432node\microsoft\windows\currentversion\runonce"
+    )
+}
+
+fn is_allowed_direct_run_value(key_part: &str, raw_val_name: &str) -> bool {
+    is_direct_run_key(key_part) && !normalize_registry_value_name(raw_val_name.trim()).is_empty()
+}
+
+fn matches_custom_reg_exclusion(full_path: &str, custom_exclusions: &[String]) -> bool {
+    let norm = normalize_registry_hive(full_path);
+    custom_exclusions.iter().any(|e| {
+        let el = normalize_registry_hive(e);
+        !el.is_empty() && (norm == el || norm.starts_with(&format!(r"{el}\")))
     })
 }
 
@@ -1147,33 +1631,64 @@ pub fn is_protected_registry_path(full_path: &str, custom_exclusions: &[String])
     false
 }
 
+fn normalize_registry_value_name(raw_name: &str) -> &str {
+    if raw_name.eq_ignore_ascii_case("(default)") {
+        ""
+    } else {
+        raw_name
+    }
+}
+
 pub fn registry_key_exists(full_path: &str) -> bool {
     let Some((hive, sub)) = parse_registry_path(full_path) else {
         return false;
     };
-    RegKey::predef(hive)
-        .open_subkey_with_flags(&sub, KEY_READ | KEY_WOW64_64KEY)
-        .is_ok()
+    match RegKey::predef(hive).open_subkey_with_flags(&sub, KEY_READ | KEY_WOW64_64KEY) {
+        Ok(_) => true,
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    }
+}
+
+pub fn registry_value_exists(full_path_with_val: &str) -> bool {
+    let Some((key_path, raw_val_name)) = full_path_with_val.rsplit_once("::") else {
+        return false;
+    };
+    let val_name = normalize_registry_value_name(raw_val_name.trim());
+    let Some((hive, sub)) = parse_registry_path(key_path) else {
+        return false;
+    };
+    match RegKey::predef(hive).open_subkey_with_flags(&sub, KEY_READ | KEY_WOW64_64KEY) {
+        Ok(k) => k.get_raw_value(val_name).is_ok(),
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    }
 }
 
 pub fn delete_registry_key(full_path: &str) -> bool {
     let Some((hive, sub)) = parse_registry_path(full_path) else {
         return false;
     };
-    let Some(pos) = sub.rfind('\\') else {
+    if sub.is_empty() {
         return false;
+    }
+
+    let (parent_opt, child_name) = match sub.rfind('\\') {
+        Some(pos) => (Some(&sub[..pos]), &sub[pos + 1..]),
+        None if hive == HKEY_CLASSES_ROOT => (None, sub.as_str()),
+        None => return false,
     };
-    let parent_path = &sub[..pos];
-    let child_name = &sub[pos + 1..];
     if child_name.is_empty() {
         return false;
     }
 
-    let direct_ok = match RegKey::predef(hive)
-        .open_subkey_with_flags(parent_path, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
-    {
-        Ok(parent) => parent.delete_subkey_all(child_name).is_ok(),
-        Err(_) => false,
+    if !registry_key_exists(full_path) {
+        return true;
+    }
+
+    let direct_ok = match parent_opt {
+        Some(parent_path) => RegKey::predef(hive)
+            .open_subkey_with_flags(parent_path, KEY_READ | KEY_WRITE | KEY_WOW64_64KEY)
+            .is_ok_and(|parent| parent.delete_subkey_all(child_name).is_ok()),
+        None => RegKey::predef(hive).delete_subkey_all(child_name).is_ok(),
     };
 
     if direct_ok && !registry_key_exists(full_path) {
@@ -1184,6 +1699,7 @@ pub fn delete_registry_key(full_path: &str) -> bool {
         HKEY_LOCAL_MACHINE => "HKLM",
         HKEY_CURRENT_USER => "HKCU",
         HKEY_CLASSES_ROOT => "HKCR",
+        HKEY_USERS => "HKU",
         _ => return false,
     };
     let normalized_full = format!(r"{short_hive}\{sub}");
@@ -1192,31 +1708,85 @@ pub fn delete_registry_key(full_path: &str) -> bool {
         .args(["delete", &normalized_full, "/f", "/reg:64"])
         .output();
 
+    if !registry_key_exists(full_path) {
+        return true;
+    }
+
+    // Fallback for WOW6432Node paths via explicit 32-bit registry view if /reg:64 did not remove it
+    let sub_lower = sub.to_ascii_lowercase();
+    if hive == HKEY_LOCAL_MACHINE {
+        if let Some(stripped) = sub_lower
+            .strip_prefix(r"software\wow6432node\")
+            .map(|_| &sub[r"software\wow6432node\".len()..])
+        {
+            let wow32_full = format!(r"{short_hive}\SOFTWARE\{stripped}");
+            let _ = Command::new("reg.exe")
+                .creation_flags(win32::CREATE_NO_WINDOW)
+                .args(["delete", &wow32_full, "/f", "/reg:32"])
+                .output();
+        }
+    }
+
     !registry_key_exists(full_path)
 }
 
 pub fn delete_registry_value(full_path_with_val: &str) -> bool {
-    let Some((key_path, val_name)) = full_path_with_val.rsplit_once("::") else {
+    let Some((key_path, raw_val_name)) = full_path_with_val.rsplit_once("::") else {
         return false;
     };
+    let val_name = normalize_registry_value_name(raw_val_name.trim());
     let Some((hive, sub)) = parse_registry_path(key_path) else {
         return false;
     };
-    match RegKey::predef(hive).open_subkey_with_flags(&sub, KEY_WRITE | KEY_WOW64_64KEY) {
-        Ok(k) => k.delete_value(val_name).is_ok(),
-        Err(_) => false,
+    if sub.is_empty() {
+        return false;
     }
+
+    let direct_ok = match RegKey::predef(hive).open_subkey_with_flags(&sub, KEY_WRITE | KEY_WOW64_64KEY) {
+        Ok(k) => match k.delete_value(val_name) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => false,
+    };
+
+    if direct_ok {
+        return true;
+    }
+
+    let short_hive = match hive {
+        HKEY_LOCAL_MACHINE => "HKLM",
+        HKEY_CURRENT_USER => "HKCU",
+        HKEY_CLASSES_ROOT => "HKCR",
+        HKEY_USERS => "HKU",
+        _ => return false,
+    };
+    let normalized_key = format!(r"{short_hive}\{sub}");
+    let mut cmd = Command::new("reg.exe");
+    cmd.creation_flags(win32::CREATE_NO_WINDOW)
+        .args(["delete", &normalized_key]);
+    if val_name.is_empty() {
+        cmd.args(["/ve", "/f", "/reg:64"]);
+    } else {
+        cmd.args(["/v", val_name, "/f", "/reg:64"]);
+    }
+    let _ = cmd.output();
+
+    !registry_value_exists(full_path_with_val)
 }
 
 pub fn parse_registry_path(full_path: &str) -> Option<(winreg::HKEY, String)> {
-    let (root, sub) = full_path.split_once('\\')?;
-    let hive = match root.to_uppercase().as_str() {
+    let (root, sub) = full_path.trim().split_once('\\')?;
+    let hive = match root.trim().to_uppercase().as_str() {
         "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
         "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
         "HKCR" | "HKEY_CLASSES_ROOT" => HKEY_CLASSES_ROOT,
+        "HKU" | "HKEY_USERS" => HKEY_USERS,
         _ => return None,
     };
-    Some((hive, sub.trim_matches('\\').to_string()))
+    Some((hive, sub.trim().trim_matches('\\').to_string()))
 }
 
 fn strip_noise_and_versions(input: &str) -> String {

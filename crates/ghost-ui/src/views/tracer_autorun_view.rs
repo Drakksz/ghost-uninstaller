@@ -282,8 +282,7 @@ fn show_autorun_startup(app: &mut GhostApp, ui: &mut Ui) {
     theme::win11_toolbar_frame().show(ui, |ui| {
         theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
             if theme::primary_icon_button(ui, IconKind::Plus, tr.btn_add_startup_entry()).clicked() {
-                app.add_autorun_open = true;
-                app.add_autorun_opened_at = ui.ctx().input(|i| i.time);
+                app.open_add_autorun_modal(ui.ctx().input(|i| i.time));
             }
             ui.add_enabled_ui(has_sel, |ui| {
                 if theme::violet_icon_button(ui, IconKind::Power, tr.btn_enable_disable()).clicked() {
