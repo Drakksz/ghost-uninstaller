@@ -11,6 +11,7 @@ This document defines the multi-agent workflow, architecture, Windows 11 Obsidia
 1. **UI / UX & i18n Architect (`win11-ui-architect`)**: Owns `crates/ghost-ui/src/views/*`, visual polish, Windows 11 Fluent spacing/motion, vector icons, and EN/PT-BR parity.
 2. **Core & Bug-Fix Engineer (`core-bugfixer`)**: Owns `crates/ghost-core/src/*` and `crates/ghost-core/tests/*`, Win32 safety, edge-case hardening, and isolated `TempDir` regression tests.
 3. **Lead Coordinator & Self-Auditor**: Coordinates parallel delegation, integrates cross-crate changes, runs static/UI/security self-audits (`clippy -D warnings`, `cargo test`, UTF-8 glyph scan, layout audit), builds release artifacts, and verifies final outputs before reporting.
+4. **Release & Push Policy (Owner Approved)**: Once a functional update passes the full self-audit (`clippy -D warnings`, `cargo test --workspace`, static UI audit, and dual release build of `ghost-ui` + `ghost-setup`), immediately commit, push to `origin/main`, update Desktop `GhostUninstaller-Setup.exe`, and publish the corresponding GitHub Release with `SHA256SUMS.txt` so the Auto-Updater distributes it automatically.
 
 ---
 
