@@ -40,6 +40,7 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
             order: egui::Order::Middle,
             width: modal_w,
             fixed_height: None,
+            anchor_rect: Some(app.workspace_rect),
             eased_t: eased,
             backdrop_alpha,
             closable: true,
@@ -376,12 +377,15 @@ fn paint_program_banner(
                     .inner_margin(Margin::symmetric(8, 5))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
+                        ui.horizontal_top(|ui| {
                             icons::paint_icon(ui, IconKind::Shield, 13.0, palette::ACCENT_VIOLET_SOFT);
-                            ui.label(
-                                RichText::new(tr.wizard_pwa_notice())
-                                    .size(11.0)
-                                    .color(palette::TEXT_PRIMARY),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr.wizard_pwa_notice())
+                                        .size(11.0)
+                                        .color(palette::TEXT_PRIMARY),
+                                )
+                                .wrap(),
                             );
                         });
                     });

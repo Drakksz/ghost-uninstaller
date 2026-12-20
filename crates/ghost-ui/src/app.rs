@@ -245,6 +245,7 @@ pub struct GhostApp {
     pub progress_pct: Option<f32>,
     pub win11_chrome_applied: bool,
     pub brand_icon_tex: Option<TextureHandle>,
+    pub workspace_rect: Rect,
 
     // Channel for background tasks
     pub tx: mpsc::Sender<BgEvent>,
@@ -412,6 +413,7 @@ impl GhostApp {
             progress_pct: None,
             win11_chrome_applied: false,
             brand_icon_tex: None,
+            workspace_rect: Rect::NOTHING,
             tx,
             rx,
             programs: Vec::new(),
@@ -2109,6 +2111,7 @@ impl eframe::App for GhostApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(palette::BG_VOID).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
+                self.workspace_rect = ui.max_rect();
                 if let Some((msg, is_error)) = self.alert_banner.clone() {
                     let mut dismiss = false;
                     let accent = if is_error { palette::DANGER } else { palette::SUCCESS };
@@ -2319,6 +2322,7 @@ impl GhostApp {
                 order: egui::Order::Middle,
                 width: modal_w,
                 fixed_height: None,
+                anchor_rect: Some(self.workspace_rect),
                 eased_t: eased,
                 backdrop_alpha,
                 closable: true,
@@ -2426,23 +2430,32 @@ impl GhostApp {
                     });
                 });
 
-                ui.add_space(10.0);
+                let has_quick_links = !prog.registry_key_path.is_empty()
+                    || !prog.install_location.is_empty()
+                    || !prog.url_info_about.is_empty();
+                if has_quick_links {
+                    ui.add_space(8.0);
+                    theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
+                        if !prog.registry_key_path.is_empty()
+                            && theme::icon_button(ui, IconKind::Tools, tr.ctx_open_in_regedit(), Some(palette::ACCENT_VIOLET_SOFT)).clicked()
+                        {
+                            open_reg = true;
+                        }
+                        if !prog.install_location.is_empty()
+                            && theme::icon_button(ui, IconKind::Folder, tr.open_folder(), None).clicked()
+                        {
+                            open_dir = true;
+                        }
+                        if !prog.url_info_about.is_empty()
+                            && theme::icon_button(ui, IconKind::ExternalLink, tr.ctx_open_website(), None).clicked()
+                        {
+                            open_web = true;
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
                 theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
-                    if !prog.registry_key_path.is_empty()
-                        && theme::icon_button(ui, IconKind::Tools, tr.ctx_open_in_regedit(), Some(palette::ACCENT_VIOLET_SOFT)).clicked()
-                    {
-                        open_reg = true;
-                    }
-                    if !prog.install_location.is_empty()
-                        && theme::icon_button(ui, IconKind::Folder, tr.open_folder(), None).clicked()
-                    {
-                        open_dir = true;
-                    }
-                    if !prog.url_info_about.is_empty()
-                        && theme::icon_button(ui, IconKind::ExternalLink, tr.ctx_open_website(), None).clicked()
-                    {
-                        open_web = true;
-                    }
                     if theme::secondary_button(ui, tr.ctx_search_online()).clicked() {
                         search_web = true;
                     }
@@ -2510,6 +2523,7 @@ impl GhostApp {
                 order: egui::Order::Middle,
                 width: modal_w,
                 fixed_height: None,
+                anchor_rect: Some(self.workspace_rect),
                 eased_t: eased,
                 backdrop_alpha,
                 closable: true,
@@ -2640,6 +2654,7 @@ impl GhostApp {
                 order: egui::Order::Middle,
                 width: modal_w,
                 fixed_height: None,
+                anchor_rect: Some(self.workspace_rect),
                 eased_t: eased,
                 backdrop_alpha,
                 closable: true,
@@ -2778,6 +2793,7 @@ impl GhostApp {
                 order: egui::Order::Middle,
                 width: modal_w,
                 fixed_height: None,
+                anchor_rect: Some(self.workspace_rect),
                 eased_t: eased,
                 backdrop_alpha,
                 closable: true,
@@ -2888,7 +2904,15 @@ impl GhostApp {
         let eased = theme::modal_motion_progress(ctx, self.confirm_opened_at);
         let backdrop_alpha = theme::modal_backdrop_alpha(eased, 0.0);
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 80.0).clamp(360.0, 460.0);
+        let anchor = if self.workspace_rect.is_finite()
+            && self.workspace_rect.width() > 200.0
+            && self.workspace_rect.height() > 160.0
+        {
+            self.workspace_rect
+        } else {
+            screen
+        };
+        let modal_w = (anchor.width() - 80.0).clamp(380.0, 460.0);
 
         let tr = self.tr();
         let (title, body, danger) = match pending {
@@ -3016,6 +3040,7 @@ impl GhostApp {
                 order: egui::Order::Foreground,
                 width: modal_w,
                 fixed_height: None,
+                anchor_rect: Some(self.workspace_rect),
                 eased_t: eased,
                 backdrop_alpha,
                 closable: false,
@@ -3023,17 +3048,18 @@ impl GhostApp {
                 accent_stroke: danger.then_some(palette::ACCENT_WINE_BRIGHT),
             },
             |ui| {
-                ui.add_space(2.0);
+                ui.add_space(6.0);
                 ui.horizontal_top(|ui| {
                     if danger {
                         icons::paint_icon(ui, IconKind::Warning, 22.0, palette::ACCENT_WINE_BRIGHT);
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                     ui.add(egui::Label::new(RichText::new(body).color(palette::TEXT_PRIMARY)).wrap());
                 });
-                ui.add_space(14.0);
+                ui.add_space(18.0);
                 theme::aligned_row(ui, theme::CONTROL_HEIGHT, |ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let go = if danger {
                             theme::danger_button(ui, tr.btn_confirm())
                         } else {

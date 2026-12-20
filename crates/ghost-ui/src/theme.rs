@@ -1035,6 +1035,7 @@ pub struct ModalConfig<'a> {
     pub order: egui::Order,
     pub width: f32,
     pub fixed_height: Option<f32>,
+    pub anchor_rect: Option<Rect>,
     pub eased_t: f32,
     pub backdrop_alpha: u8,
     pub closable: bool,
@@ -1062,21 +1063,28 @@ pub struct ModalDialogResponse<R> {
 ///   and tooltips (`Order::Tooltip`) strictly above them.
 /// - Confirmation dialogs on `Order::Foreground` sit strictly above `Order::Middle` base modals
 ///   at full brightness while blocking interaction and Tab focus behind them via `set_modal_layer`.
+/// - Dialog cards center on `cfg.anchor_rect` (the workspace canvas, excluding the sidebar) while
+///   the backdrop covers the entire window viewport, clamped strictly inside `screen.shrink(16.0)`.
 pub fn show_modal_dialog<R>(
     ctx: &egui::Context,
     cfg: ModalConfig<'_>,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> ModalDialogResponse<R> {
-    const TITLE_BAR_H: f32 = 34.0;
-    const BODY_PAD: f32 = 12.0;
+    const TITLE_BAR_H: f32 = 38.0;
+    const BODY_PAD: f32 = 14.0;
 
     let screen = ctx.screen_rect();
     let safe_rect = screen.shrink(16.0);
+    let anchor = cfg
+        .anchor_rect
+        .filter(|r| r.is_finite() && r.width() > 200.0 && r.height() > 160.0)
+        .unwrap_or(screen);
     let modal_w = cfg.width.clamp(280.0, safe_rect.width().max(280.0));
     let max_h = safe_rect.height().max(180.0);
     let inner_w = (modal_w - BODY_PAD * 2.0).max(200.0);
-    let card_alpha = 0.28 + 0.72 * cfg.eased_t.clamp(0.0, 1.0);
-    let y_offset = modal_glide_offset(cfg.eased_t.clamp(0.0, 1.0));
+    let eased_clamped = cfg.eased_t.clamp(0.0, 1.0);
+    let card_alpha = 0.28 + 0.72 * eased_clamped;
+    let y_offset = modal_glide_offset(eased_clamped);
 
     let area_id = egui::Id::new(cfg.id_salt);
     let size_id = area_id.with("measured_card_h");
@@ -1116,16 +1124,16 @@ pub fn show_modal_dialog<R>(
             );
         }
 
-        // Compute centered dialog rect clamped strictly inside the viewport safe margin.
-        let ideal_top = screen.center().y - est_h * 0.5 + y_offset;
+        // Center dialog card on workspace canvas (`anchor`), clamped strictly inside `safe_rect`.
+        let ideal_top = anchor.center().y - est_h * 0.5 + y_offset;
         let max_top = (safe_rect.bottom() - est_h).max(safe_rect.top());
         let card_top = ideal_top.clamp(safe_rect.top(), max_top);
-        let card_left = (screen.center().x - modal_w * 0.5)
-            .clamp(safe_rect.left(), (safe_rect.right() - modal_w).max(safe_rect.left()));
+        let ideal_left = anchor.center().x - modal_w * 0.5;
+        let card_left = ideal_left.clamp(safe_rect.left(), (safe_rect.right() - modal_w).max(safe_rect.left()));
         let card_rect = Rect::from_min_size(pos2(card_left, card_top), vec2(modal_w, est_h));
 
-        // Reserve painter slots BEFORE creating inner widgets so shadow, card fill, and header
-        // paint strictly behind all dialog controls and strictly above the backdrop.
+        // Reserve painter slot BEFORE creating inner widgets so shadow, card fill, header, and
+        // single animated seam paint strictly behind dialog controls and above the backdrop.
         let card_bg_idx = ui.painter().add(Shape::Noop);
 
         // 2. Card-level blocker created AFTER backdrop and BEFORE content widgets so clicks on
@@ -1144,16 +1152,15 @@ pub fn show_modal_dialog<R>(
         card_ui.set_clip_rect(safe_rect);
         card_ui.multiply_opacity(card_alpha);
 
-        // Titlebar row (Win11 Fluent wine-obsidian header)
+        // Symmetrically centered Win11 Fluent titlebar text (never overlaps optional close `X`).
         let title_rect = Rect::from_min_size(card_rect.min, vec2(modal_w, TITLE_BAR_H));
-        let close_reserve = if cfg.closable { 34.0 } else { 12.0 };
         let title_clip = Rect::from_min_max(
-            pos2(title_rect.left() + 14.0, title_rect.top()),
-            pos2((title_rect.right() - close_reserve).max(title_rect.left() + 40.0), title_rect.bottom()),
+            pos2(title_rect.left() + 36.0, title_rect.top()),
+            pos2((title_rect.right() - 36.0).max(title_rect.left() + 48.0), title_rect.bottom()),
         );
         card_ui.painter().with_clip_rect(title_clip).text(
-            pos2(title_rect.left() + 14.0, title_rect.center().y),
-            Align2::LEFT_CENTER,
+            title_rect.center(),
+            Align2::CENTER_CENTER,
             cfg.title,
             FontId::proportional(14.5),
             Color32::WHITE,
@@ -1161,7 +1168,7 @@ pub fn show_modal_dialog<R>(
 
         if cfg.closable {
             let btn_rect = Rect::from_center_size(
-                pos2(title_rect.right() - 18.0, title_rect.center().y),
+                pos2(title_rect.right() - 20.0, title_rect.center().y),
                 vec2(24.0, 24.0),
             );
             let close_resp = card_ui.interact(
@@ -1202,7 +1209,7 @@ pub fn show_modal_dialog<R>(
             }
         }
 
-        // Body UI positioned strictly below titlebar with uniform padding.
+        // Body UI positioned strictly below titlebar with uniform padding; zero duplicate accent bar.
         let max_body_h = (max_h - TITLE_BAR_H - BODY_PAD * 2.0).max(80.0);
         let body_h = match cfg.fixed_height {
             Some(fh) => (fh.min(max_h) - TITLE_BAR_H - BODY_PAD * 2.0).max(80.0),
@@ -1218,21 +1225,25 @@ pub fn show_modal_dialog<R>(
                 .max_rect(body_rect)
                 .layout(Layout::top_down(Align::LEFT)),
         );
+        body_ui.set_clip_rect(Rect::from_min_max(
+            pos2(card_rect.left() + 2.0, title_rect.bottom() + 2.0),
+            pos2(card_rect.right() - 2.0, safe_rect.bottom() - 2.0),
+        ));
         body_ui.set_min_width(inner_w);
         body_ui.set_max_width(inner_w);
         if cfg.fixed_height.is_some() {
             body_ui.set_min_height(body_h);
         }
 
-        paint_modal_accent_bar(&mut body_ui, cfg.eased_t);
-        body_ui.add_space(6.0);
         let inner = add_contents(&mut body_ui);
 
-        let used_body_h = body_ui.min_rect().height().max(body_ui.cursor().top() - body_rect.top());
-        let measured_h = cfg
-            .fixed_height
-            .map(|fh| fh.min(max_h))
-            .unwrap_or_else(|| (TITLE_BAR_H + BODY_PAD * 2.0 + used_body_h).clamp(120.0, max_h));
+        // Expand card height if content ever exceeds `fixed_height` so controls NEVER spill out.
+        let used_body_h = body_ui.min_rect().height();
+        let needed_h = (TITLE_BAR_H + BODY_PAD * 2.0 + used_body_h).clamp(120.0, max_h);
+        let measured_h = match cfg.fixed_height {
+            Some(fh) => fh.max(needed_h).min(max_h),
+            None => needed_h,
+        };
 
         if cfg.fixed_height.is_none() {
             let needs_update = cached_h.is_none_or(|prev| (prev - measured_h).abs() > 0.5);
@@ -1258,6 +1269,19 @@ pub fn show_modal_dialog<R>(
                 vec2((final_card_rect.width() - 2.0).max(1.0), TITLE_BAR_H - 1.0),
             );
 
+            // Single sleek 2px animated Wine-Red Fluent reveal seam flush along title_rect.bottom().
+            let seam_w = (final_card_rect.width() - 2.0).max(1.0);
+            let seam_track = Rect::from_min_size(
+                pos2(final_card_rect.left() + 1.0, title_rect.bottom() - 1.0),
+                vec2(seam_w, 2.0),
+            );
+            let reveal_w = seam_w * eased_clamped;
+            let reveal_cx = seam_track.center().x;
+            let seam_fill = Rect::from_min_max(
+                pos2(reveal_cx - reveal_w * 0.5, seam_track.top()),
+                pos2(reveal_cx + reveal_w * 0.5, seam_track.bottom()),
+            );
+
             ui.painter().set(
                 card_bg_idx,
                 Shape::Vec(vec![
@@ -1272,12 +1296,15 @@ pub fn show_modal_dialog<R>(
                         header_cr,
                         palette::BG_SELECTED.gamma_multiply(card_alpha),
                     ),
-                    Shape::line_segment(
-                        [
-                            pos2(final_card_rect.left() + 1.0, title_rect.bottom()),
-                            pos2(final_card_rect.right() - 1.0, title_rect.bottom()),
-                        ],
-                        Stroke::new(1.0, stroke_col),
+                    Shape::rect_filled(
+                        seam_track,
+                        CornerRadius::ZERO,
+                        Color32::from_rgb(76, 30, 52).gamma_multiply(card_alpha),
+                    ),
+                    Shape::rect_filled(
+                        seam_fill,
+                        CornerRadius::ZERO,
+                        palette::ACCENT_WINE_BRIGHT.gamma_multiply(card_alpha),
                     ),
                     Shape::rect_stroke(
                         final_card_rect,
@@ -1297,21 +1324,4 @@ pub fn show_modal_dialog<R>(
     });
 
     resp.inner
-}
-
-/// Paint an animated Wine-Red Fluent accent reveal bar across the top edge of a modal.
-pub fn paint_modal_accent_bar(ui: &mut Ui, eased_t: f32) {
-    let w = ui.available_width().max(1.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 3.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(2), Color32::from_rgba_unmultiplied(164, 24, 58, 36));
-        let bar_w = rect.width() * eased_t.clamp(0.0, 1.0);
-        let cx = rect.center().x;
-        let fill_rect = Rect::from_min_max(
-            pos2(cx - bar_w * 0.5, rect.top()),
-            pos2(cx + bar_w * 0.5, rect.bottom()),
-        );
-        p.rect_filled(fill_rect, CornerRadius::same(2), palette::ACCENT_WINE_BRIGHT);
-    }
 }

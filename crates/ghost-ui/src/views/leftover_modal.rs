@@ -31,10 +31,18 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
     let overlay_eased = app.confirm_overlay_eased(ctx);
     let backdrop_alpha = theme::modal_backdrop_alpha(eased, overlay_eased);
 
-    // Fits comfortably with generous margins at both 1040x660 (min viewport) and 1360x840+.
+    // Size & center cleanly inside the workspace canvas at both 1040x660 and 1360x840+.
     let screen = ctx.screen_rect();
-    let modal_w = (screen.width() - 96.0).clamp(680.0, 920.0);
-    let modal_h = (screen.height() - 120.0).clamp(380.0, 490.0);
+    let anchor = if app.workspace_rect.is_finite()
+        && app.workspace_rect.width() > 200.0
+        && app.workspace_rect.height() > 160.0
+    {
+        app.workspace_rect
+    } else {
+        screen
+    };
+    let modal_w = (anchor.width() - 48.0).clamp(660.0, 900.0);
+    let modal_h = (anchor.height() - 44.0).clamp(380.0, 520.0);
     let title = tr.leftover_modal_title(&app.leftover_modal.program_name);
 
     let is_deleting = app.leftover_modal.deleting;
@@ -55,6 +63,7 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
             order: egui::Order::Middle,
             width: modal_w,
             fixed_height: Some(modal_h),
+            anchor_rect: Some(app.workspace_rect),
             eased_t: eased,
             backdrop_alpha,
             closable: true,
@@ -62,14 +71,13 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
             accent_stroke: None,
         },
         |ui| {
-            let content_w = ui.available_width().max(640.0);
+            let content_w = ui.available_width().max(600.0);
             let error_banner_msg = app.leftover_modal.error_banner.clone();
-            let has_error_banner = error_banner_msg.is_some();
 
-            // Row 1: Mode, Re-Scan, Quick Selection, and Recycle Bin toggle (spacious in EN & PT-BR)
+            // Row 1: Mode, Re-Scan, Quick Selection, and Recycle Bin toggle (fits cleanly in EN & PT-BR at 1040x660)
             ui.add_enabled_ui(controls_enabled, |ui| {
                 theme::aligned_row(ui, CONTROL_HEIGHT, |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     if !app.leftover_modal.preloaded_trace {
                         ui.label(
                             RichText::new(tr.scan_mode_label())
@@ -78,7 +86,7 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                         );
                         egui::ComboBox::from_id_salt("modal_scan_mode")
                             .selected_text(tr.scan_mode(app.leftover_modal.scan_mode))
-                            .width(96.0)
+                            .width(86.0)
                             .show_ui(ui, |ui| {
                                 for m in [ScanMode::Safe, ScanMode::Moderate, ScanMode::Advanced] {
                                     ui.selectable_value(&mut app.leftover_modal.scan_mode, m, tr.scan_mode(m));
@@ -154,11 +162,12 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let search_w = if content_w < 760.0 { 130.0 } else { 180.0 };
                         theme::fluent_search_box(
                             ui,
                             &mut app.leftover_modal.filter_text,
                             tr.filter_artifacts_hint(),
-                            170.0,
+                            search_w,
                         );
                         if app.leftover_modal.scanning {
                             ui.label(
@@ -239,11 +248,12 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                 .map(|(i, _)| i)
                 .collect();
 
-            // Strictly bounded table height so the footer bar ALWAYS stays visible at 1040x660 & 1360x840+.
-            let chrome_overhead = if has_error_banner { 244.0 } else { 198.0 };
-            let table_h = (modal_h - chrome_overhead).clamp(120.0, 294.0);
-            let inner_table_w = (content_w - 14.0).max(620.0);
-            let path_col_w = (inner_table_w - 410.0).max(240.0);
+            // Derive table height directly from remaining space so the footer ALWAYS stays inside the card.
+            let footer_reserve = CONTROL_HEIGHT + ui.spacing().item_spacing.y + 8.0 + 4.0;
+            let card_chrome_v = 14.0; // card_frame inner_margin(6)*2 + 2px stroke
+            let table_h = (ui.available_height() - footer_reserve - card_chrome_v).clamp(110.0, 360.0);
+            let inner_table_w = (content_w - 14.0).max(580.0);
+            let path_col_w = (inner_table_w - 400.0).max(190.0);
 
             ui.add_enabled_ui(controls_enabled, |ui| {
                 theme::card_frame().inner_margin(Margin::same(6)).show(ui, |ui| {
@@ -261,14 +271,15 @@ pub fn show(app: &mut GhostApp, ctx: &egui::Context) {
                             .auto_shrink([false, false])
                             .striped(true)
                             .resizable(false)
-                            .max_scroll_height((table_h - 32.0).max(80.0))
+                            // Subtract header height (24px) + cushion so header + body stay strictly inside `table_h`.
+                            .max_scroll_height((table_h - 32.0).max(72.0))
                             .cell_layout(Layout::left_to_right(Align::Center))
                             .column(Column::exact(30.0))
                             .column(Column::exact(82.0))
                             .column(Column::exact(56.0))
                             .column(Column::remainder().at_least(path_col_w).clip(true))
                             .column(Column::exact(74.0))
-                            .column(Column::exact(100.0).clip(true))
+                            .column(Column::exact(96.0).clip(true))
                             .sense(egui::Sense::click())
                             .header(24.0, |mut h| {
                                 for t in [
