@@ -277,6 +277,23 @@ pub struct JunkFileItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JunkCategorySummary {
+    pub category: String,
+    pub root_hint: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JunkScanReport {
+    pub categories: Vec<JunkCategorySummary>,
+    pub items: Vec<JunkFileItem>,
+    pub total_files: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackCleanerItem {
     pub id: String,
     pub category: TrackCategory,

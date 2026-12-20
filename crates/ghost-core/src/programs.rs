@@ -496,6 +496,37 @@ pub fn remove_uninstall_entry_only(store: &AppDataStore, program: &InstalledProg
     )
 }
 
+/// Batch-remove all broken/orphaned Uninstall entries in `programs` (each backed up to `.reg` first).
+pub fn remove_broken_entries_batch(
+    store: &AppDataStore,
+    programs: &[InstalledProgram],
+) -> (usize, usize, String) {
+    let broken: Vec<&InstalledProgram> = programs.iter().filter(|p| p.is_broken_entry).collect();
+    if broken.is_empty() {
+        return (0, 0, "No broken Uninstall entries to clean.".into());
+    }
+
+    let mut removed = 0usize;
+    let mut failed = 0usize;
+    for prog in broken {
+        let (ok, _) = remove_uninstall_entry_only(store, prog);
+        if ok {
+            removed += 1;
+        } else {
+            failed += 1;
+        }
+    }
+
+    let summary = if failed == 0 {
+        format!("Removed {removed} broken Uninstall entry(ies) (safety .reg backups saved).")
+    } else {
+        format!(
+            "Removed {removed} broken Uninstall entry(ies), {failed} failed (Administrator elevation may be required for HKLM keys)."
+        )
+    };
+    (removed, failed, summary)
+}
+
 pub fn run_builtin_uninstaller(program: &InstalledProgram, silent: bool) -> (bool, i32, String) {
     let raw = if silent && !program.quiet_uninstall_string.is_empty() {
         program.quiet_uninstall_string.as_str()

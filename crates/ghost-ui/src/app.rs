@@ -130,7 +130,7 @@ pub enum BgEvent {
     ExtensionsLoaded(Vec<BrowserExtension>),
     AutorunsLoaded(Vec<AutorunEntry>),
     ScheduledTasksLoaded(Vec<ScheduledTaskEntry>),
-    JunkLoaded(Vec<JunkFileItem>),
+    JunkLoaded(JunkScanReport),
     TracksScanned(Vec<TrackCleanerItem>),
     LeftoversLoaded(Vec<LeftoverItem>),
     UninstallerFinished {
@@ -245,6 +245,7 @@ pub struct GhostApp {
     pub show_system_comp: bool,
     pub show_updates: bool,
     pub selected_program_idx: Option<usize>,
+    pub program_last_click_vis: Option<usize>,
     pub forced_panel_open: bool,
     pub forced_name: String,
     pub forced_path: String,
@@ -284,6 +285,11 @@ pub struct GhostApp {
     pub add_autorun_all_users: bool,
 
     pub junk_items: Vec<JunkFileItem>,
+    pub junk_categories: Vec<JunkCategorySummary>,
+    pub junk_category_filter: Option<String>,
+    pub junk_loaded: bool,
+    pub junk_permanent_delete: bool,
+    pub junk_empty_recycle_bin: bool,
     pub junk_patterns_input: String,
 
     pub track_items: Vec<TrackCleanerItem>,
@@ -341,6 +347,7 @@ pub struct GhostApp {
 pub enum ConfirmAction {
     BatchUninstall { programs: Vec<InstalledProgram> },
     RemoveBrokenEntry { program: InstalledProgram },
+    CleanAllBrokenEntries { programs: Vec<InstalledProgram> },
     RemoveWinApp { app: WindowsAppPackage, delete_data: bool },
     BatchRemoveWinApps { apps: Vec<WindowsAppPackage>, delete_data: bool },
     RemoveExtension { ext: BrowserExtension },
@@ -395,6 +402,7 @@ impl GhostApp {
             program_sort_asc: true,
             program_grid_mode: false,
             selected_program_idx: None,
+            program_last_click_vis: None,
             forced_panel_open: false,
             forced_name: String::new(),
             forced_path: String::new(),
@@ -429,6 +437,11 @@ impl GhostApp {
             add_autorun_args: String::new(),
             add_autorun_all_users: false,
             junk_items: Vec::new(),
+            junk_categories: Vec::new(),
+            junk_category_filter: None,
+            junk_loaded: false,
+            junk_permanent_delete: true,
+            junk_empty_recycle_bin: false,
             junk_patterns_input,
             track_items: tracks::build_tracks_catalog(),
             tracks_category_filter: None,
@@ -946,8 +959,8 @@ impl GhostApp {
             .collect();
         let excluded = self.settings.custom_excluded_folders.clone();
         std::thread::spawn(move || {
-            let items = junk::scan_junk_files(&patterns, &[], &excluded);
-            let _ = tx.send(BgEvent::JunkLoaded(items));
+            let report = junk::scan_junk_report(&patterns, &[], &excluded);
+            let _ = tx.send(BgEvent::JunkLoaded(report));
         });
     }
 
@@ -971,6 +984,7 @@ impl GhostApp {
                     self.status_text = tr.status_loaded_programs(list.len());
                     self.programs = list;
                     self.selected_program_idx = None;
+                    self.program_last_click_vis = None;
                     self.busy = false;
                 }
                 BgEvent::ProgramIconBatch(batch) => {
@@ -1006,10 +1020,11 @@ impl GhostApp {
                     self.scheduled_tasks_loaded = true;
                     self.busy = false;
                 }
-                BgEvent::JunkLoaded(items) => {
-                    let total: u64 = items.iter().map(|i| i.size_bytes).sum();
-                    self.status_text = tr.status_loaded_junk(items.len(), &format_bytes(total));
-                    self.junk_items = items;
+                BgEvent::JunkLoaded(report) => {
+                    self.status_text = tr.status_loaded_junk(report.total_files, &format_bytes(report.total_bytes));
+                    self.junk_items = report.items;
+                    self.junk_categories = report.categories;
+                    self.junk_loaded = true;
                     self.busy = false;
                 }
                 BgEvent::TracksScanned(items) => {
@@ -1074,9 +1089,6 @@ impl GhostApp {
                     if kind == "Shred" {
                         self.shred_running = false;
                         self.shred_queue.clear();
-                    }
-                    if kind == "Junk" {
-                        self.junk_items.retain(|i| std::path::Path::new(&i.path).exists());
                     }
                     if kind == "Leftovers" {
                         self.leftover_modal.open = false;
@@ -1300,16 +1312,25 @@ impl GhostApp {
                     let mut aggregated_leftovers = Vec::new();
                     let mut seen_paths = std::collections::HashSet::new();
 
-                    for p in &programs {
-                        let _ = tx.send(BgEvent::Status(tr_bg.status_running_uninstaller(&p.display_name)));
-                        if do_backup && !p.registry_key_path.is_empty() {
-                            let _ = system_tools::export_registry_backup(
-                                &store,
-                                &p.registry_key_path,
-                                &format!("BatchUninstall_{}", p.display_name),
-                            );
-                        }
-                        let (ok, _, msg) = programs::run_builtin_uninstaller(p, true);
+                    for (i, p) in programs.iter().enumerate() {
+                        let step_pct = ((i as f32) / (count.max(1) as f32)) * 100.0;
+                        let _ = tx.send(BgEvent::Progress(
+                            format!("[{}/{}] {}", i + 1, count, tr_bg.status_running_uninstaller(&p.display_name)),
+                            step_pct,
+                        ));
+                        let (ok, msg) = if p.is_broken_entry {
+                            programs::remove_uninstall_entry_only(&store, p)
+                        } else {
+                            if do_backup && !p.registry_key_path.is_empty() {
+                                let _ = system_tools::export_registry_backup(
+                                    &store,
+                                    &p.registry_key_path,
+                                    &format!("BatchUninstall_{}", p.display_name),
+                                );
+                            }
+                            let (run_ok, _, run_msg) = programs::run_builtin_uninstaller(p, true);
+                            (run_ok, run_msg)
+                        };
                         if ok { ok_count += 1; } else { fail_count += 1; }
 
                         let found = leftovers::scan_leftovers_with_context(&leftovers::ScanContext {
@@ -1329,16 +1350,18 @@ impl GhostApp {
                             }
                         }
 
-                        store.append_history(UninstallHistoryEntry {
-                            id: short_id(),
-                            timestamp_utc: Utc::now(),
-                            program_name: p.display_name.clone(),
-                            publisher: p.publisher.clone(),
-                            action_type: "Batch Uninstall".into(),
-                            leftovers_removed: 0,
-                            bytes_freed: 0,
-                            notes: msg,
-                        });
+                        if !p.is_broken_entry {
+                            store.append_history(UninstallHistoryEntry {
+                                id: short_id(),
+                                timestamp_utc: Utc::now(),
+                                program_name: p.display_name.clone(),
+                                publisher: p.publisher.clone(),
+                                action_type: "Batch Uninstall".into(),
+                                leftovers_removed: 0,
+                                bytes_freed: 0,
+                                notes: msg,
+                            });
+                        }
                     }
                     let summary = if aggregated_leftovers.is_empty() {
                         tr_bg.status_batch_finished(ok_count, fail_count)
@@ -1358,6 +1381,15 @@ impl GhostApp {
                 self.backups = self.store.load_backups();
                 self.history = self.store.load_history();
                 if ok {
+                    self.spawn_load_programs();
+                }
+            }
+            ConfirmAction::CleanAllBrokenEntries { programs } => {
+                let (removed, _failed, msg) = programs::remove_broken_entries_batch(&self.store, &programs);
+                self.status_text = msg;
+                self.backups = self.store.load_backups();
+                self.history = self.store.load_history();
+                if removed > 0 {
                     self.spawn_load_programs();
                 }
             }
@@ -1449,22 +1481,33 @@ impl GhostApp {
             ConfirmAction::CleanJunk => {
                 self.busy = true;
                 self.status_text = tr.status_cleaning_junk().into();
-                let items = self.junk_items.clone();
-                let use_recycle = self.settings.send_leftovers_to_recycle_bin;
+                let mut items = self.junk_items.clone();
+                let send_to_recycle = !self.junk_permanent_delete;
+                let empty_bin = self.junk_empty_recycle_bin;
                 let tx = self.tx.clone();
                 let store = self.store.clone();
                 std::thread::spawn(move || {
-                    let res = junk::clean_junk_files(&items, use_recycle);
+                    let res = junk::clean_junk_files_with_progress(
+                        &items,
+                        send_to_recycle,
+                        empty_bin,
+                        |msg, pct| {
+                            let _ = tx.send(BgEvent::Progress(msg, pct));
+                        },
+                    );
                     store.append_history(UninstallHistoryEntry {
                         id: short_id(),
                         timestamp_utc: Utc::now(),
-                        program_name: "Junk Files Cleaner".into(),
+                        program_name: "Windows Temp & Junk Cleaner".into(),
                         publisher: String::new(),
                         action_type: "Junk Cleanup".into(),
                         leftovers_removed: res.items_processed,
                         bytes_freed: res.bytes_freed,
                         notes: res.message.clone(),
                     });
+                    items.retain(|i| std::path::Path::new(&i.path).exists());
+                    let remaining_report = junk::build_report_from_items(items);
+                    let _ = tx.send(BgEvent::JunkLoaded(remaining_report));
                     let _ = tx.send(BgEvent::OperationDone("Junk".into(), res));
                 });
             }
@@ -1926,6 +1969,7 @@ impl GhostApp {
                     ActiveTab::WinApps if !self.win_apps_loaded => self.spawn_load_winapps(),
                     ActiveTab::Extensions if !self.extensions_loaded => self.spawn_load_extensions(),
                     ActiveTab::Autorun if !self.autoruns_loaded => self.spawn_load_autoruns(),
+                    ActiveTab::Junk if !self.junk_loaded => self.spawn_scan_junk(),
                     ActiveTab::Traced => self.traces = self.store.load_all_traces(),
                     ActiveTab::Backups => {
                         self.backups = self.store.load_backups();
@@ -2544,6 +2588,11 @@ impl GhostApp {
                 tr.confirm_remove_broken_body(&program.display_name),
                 true,
             ),
+            ConfirmAction::CleanAllBrokenEntries { programs } => (
+                tr.confirm_clean_all_broken_title(),
+                tr.confirm_clean_all_broken_body(programs.len()),
+                true,
+            ),
             ConfirmAction::RemoveWinApp { app, .. } => (
                 tr.confirm_winapp_title(),
                 tr.confirm_winapp_body(&app.name, &app.package_full_name),
@@ -2572,7 +2621,16 @@ impl GhostApp {
             ConfirmAction::CleanJunk => {
                 let count = self.junk_items.iter().filter(|i| i.selected).count();
                 let bytes: u64 = self.junk_items.iter().filter(|i| i.selected).map(|i| i.size_bytes).sum();
-                (tr.confirm_junk_title(), tr.confirm_junk_body(count, &format_bytes(bytes)), true)
+                (
+                    tr.confirm_junk_title(),
+                    tr.confirm_junk_body_detailed(
+                        count,
+                        &format_bytes(bytes),
+                        self.junk_permanent_delete,
+                        self.junk_empty_recycle_bin,
+                    ),
+                    true,
+                )
             }
             ConfirmAction::CleanTracks => {
                 let count = self.track_items.iter().filter(|i| i.selected).count();

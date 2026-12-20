@@ -2528,4 +2528,169 @@ impl Tr {
             Language::PtBr => format!("Resetando App do Windows '{name}'..."),
         }
     }
+
+    // -------------------------------------------------------------------------
+    // v1.3.0 Features: Multi-Select Uninstall, Clean All Broken Entries,
+    // Multi-GB Windows Temp & Cache Cleaner
+    // -------------------------------------------------------------------------
+
+    pub fn ribbon_uninstall_count(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Uninstall ({count})"),
+            Language::PtBr => format!("Desinstalar ({count})"),
+        }
+    }
+
+    pub fn ribbon_clean_temp(&self) -> &'static str {
+        self.pick("Clean Temp", "Limpar Temp")
+    }
+
+    pub fn multi_sel_summary(&self, count: usize, size: &str) -> String {
+        match self.0 {
+            Language::En => format!("{count} program(s) checked • {size} (Ctrl/Shift+Click supported)"),
+            Language::PtBr => format!("{count} programa(s) marcado(s) • {size} (Ctrl/Shift+Clique ativo)"),
+        }
+    }
+
+    pub fn btn_uninstall_checked(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Uninstall Selected ({count})"),
+            Language::PtBr => format!("Desinstalar Selecionados ({count})"),
+        }
+    }
+
+    pub fn btn_clear_selection(&self) -> &'static str {
+        self.pick("Clear Selection", "Limpar Seleção")
+    }
+
+    pub fn btn_select_visible(&self) -> &'static str {
+        self.pick("Select Visible", "Marcar Visíveis")
+    }
+
+    pub fn ctx_batch_uninstall_checked(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Batch Uninstall {count} Selected Programs"),
+            Language::PtBr => format!("Desinstalar {count} Programas Selecionados em Lote"),
+        }
+    }
+
+    pub fn broken_banner_text(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!(
+                "{count} broken/orphaned program entry(ies) detected (missing files/uninstaller on disk)."
+            ),
+            Language::PtBr => format!(
+                "{count} entrada(s) quebrada(s)/órfã(s) detectada(s) (arquivos já removidos do disco)."
+            ),
+        }
+    }
+
+    pub fn btn_view_broken(&self) -> &'static str {
+        self.pick("View Broken", "Ver Quebrados")
+    }
+
+    pub fn btn_clean_all_broken(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!("Remove All Broken ({count})"),
+            Language::PtBr => format!("Remover Quebrados ({count})"),
+        }
+    }
+
+    pub fn confirm_clean_all_broken_title(&self) -> &'static str {
+        self.pick("Remove All Broken Entries", "Remover Todas Entradas Quebradas")
+    }
+
+    pub fn confirm_clean_all_broken_body(&self, count: usize) -> String {
+        match self.0 {
+            Language::En => format!(
+                "Remove all {count} orphaned/broken Uninstall registry entry(ies)?\n\nA safety .reg backup will be created for each entry before deletion."
+            ),
+            Language::PtBr => format!(
+                "Remover todas as {count} entrada(s) quebrada(s) do Registro?\n\nUm backup .reg de segurança será salvo automaticamente para cada entrada antes de excluir."
+            ),
+        }
+    }
+
+    pub fn btn_scan_windows_temp(&self) -> &'static str {
+        self.pick("Scan Windows Temp & Junk", "Escanear Temp e Lixo do Windows")
+    }
+
+    pub fn btn_clean_junk_with_size(&self, size: &str) -> String {
+        match self.0 {
+            Language::En => format!("Clean Selected ({size})"),
+            Language::PtBr => format!("Limpar Selecionados ({size})"),
+        }
+    }
+
+    pub fn chk_junk_permanent_delete(&self) -> &'static str {
+        self.pick(
+            "Permanent delete (free GBs immediately)",
+            "Exclusão permanente (liberar GBs agora)",
+        )
+    }
+
+    pub fn chk_junk_empty_recycle_bin(&self) -> &'static str {
+        self.pick("Also empty Recycle Bin", "Esvaziar Lixeira também")
+    }
+
+    pub fn junk_all_categories_pill(&self, count: usize, size: &str) -> String {
+        match self.0 {
+            Language::En => format!("All ({count} • {size})"),
+            Language::PtBr => format!("Todos ({count} • {size})"),
+        }
+    }
+
+    pub fn junk_showing_top_hint(&self, shown: usize, total: usize) -> String {
+        match self.0 {
+            Language::En => format!(
+                "Showing top {shown} largest of {total} files — ALL checked files will be cleaned."
+            ),
+            Language::PtBr => format!(
+                "Mostrando os {shown} maiores de {total} arquivos — TODOS os marcados serão limpos."
+            ),
+        }
+    }
+
+    pub fn junk_empty_prompt(&self) -> &'static str {
+        self.pick(
+            "Click 'Scan Windows Temp & Junk' to detect multi-GB Temp, Windows Update, Delivery Optimization, GPU Shader Cache, and Crash Dumps.",
+            "Clique em 'Escanear Temp e Lixo do Windows' para detectar gigabytes em Temp, Windows Update, Otimização de Entrega, Cache de GPU e Crash Dumps.",
+        )
+    }
+
+    pub fn confirm_junk_body_detailed(&self, count: usize, size: &str, permanent: bool, empty_bin: bool) -> String {
+        match self.0 {
+            Language::En => format!(
+                "{} {} selected temp/junk file(s) ({}){}\n\nFiles currently locked by running Windows services are safely skipped.",
+                if permanent { "Permanently delete" } else { "Move to Recycle Bin:" },
+                count,
+                size,
+                if empty_bin { " and empty the Windows Recycle Bin?" } else { "?" }
+            ),
+            Language::PtBr => format!(
+                "{} {} arquivo(s) temporário(s)/inútil(eis) ({}){}\n\nArquivos em uso pelo Windows são pulados automaticamente com segurança.",
+                if permanent { "Excluir permanentemente" } else { "Enviar para a Lixeira" },
+                count,
+                size,
+                if empty_bin { " e esvaziar a Lixeira do Windows?" } else { "?" }
+            ),
+        }
+    }
+
+    pub fn junk_category_label<'a>(&self, key: &'a str) -> &'a str {
+        match (self.0, key) {
+            (Language::PtBr, "User Temp") => "Temp do Usuário",
+            (Language::PtBr, "Windows Temp") => "Temp do Windows",
+            (Language::PtBr, "Windows Update Cache") => "Cache Windows Update",
+            (Language::PtBr, "Delivery Optimization") => "Otimização de Entrega",
+            (Language::PtBr, "GPU Shader Cache") => "Cache Shader GPU",
+            (Language::PtBr, "Crash Dumps") => "Crash Dumps",
+            (Language::PtBr, "Error Reporting") => "Relatórios de Erro (WER)",
+            (Language::PtBr, "Windows Logs & Cache") => "Logs e Cache Windows",
+            (Language::PtBr, "Thumbnail Cache") => "Cache de Miniaturas",
+            (Language::PtBr, "Downloads (Pattern Match)") => "Downloads (Padrões)",
+            (Language::PtBr, "Custom Folder") => "Pasta Personalizada",
+            _ => key,
+        }
+    }
 }

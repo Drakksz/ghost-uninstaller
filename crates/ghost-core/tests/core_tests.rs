@@ -1,18 +1,22 @@
 use ghost_core::autorun::{add_autorun_entry, delete_scheduled_task, set_scheduled_task_enabled};
 use ghost_core::installer::{create_shortcut, default_install_dir};
-use ghost_core::junk::{matches_any_wildcard, wildcard_match};
+use ghost_core::junk::{
+    build_report_from_items, clean_junk_files_with_progress, matches_any_wildcard,
+    scan_junk_report, wildcard_match,
+};
 use ghost_core::leftovers::{
     extract_pwa_app_id, extract_search_tokens, is_browser_web_app, is_protected_folder_path,
     is_protected_registry_path, is_vendor_root_folder, is_vendor_root_reg_path, matches_any_token,
     parse_registry_path, scan_leftovers_with_context, ScanContext,
 };
 use ghost_core::models::{
-    format_bytes, AppSettings, InstalledProgram, Language, ScanMode, ShredAlgorithm,
+    format_bytes, AppSettings, InstalledProgram, JunkFileItem, Language, ScanMode, ShredAlgorithm,
     TrackCategory, TrackCleanerItem, UninstallHistoryEntry, WindowsAppPackage,
 };
 use ghost_core::programs::{
     classify_program, deduplicate_programs, export_programs, get_installed_programs,
-    is_entry_broken, remove_uninstall_entry_only, run_modify_or_repair, split_command_line,
+    is_entry_broken, remove_broken_entries_batch, remove_uninstall_entry_only,
+    run_modify_or_repair, split_command_line,
 };
 use ghost_core::shredder::{shred_paths, shred_single_file};
 use ghost_core::store::AppDataStore;
@@ -1185,4 +1189,192 @@ fn test_scheduled_task_protection_and_winapps_guards() {
         selected: false,
     };
     assert!(!open_in_microsoft_store(&bad_app));
+}
+
+#[test]
+fn test_junk_report_aggregation_and_clean_with_empty_subdir_pruning() {
+    // 1. Verify build_report_from_items aggregates totals & sorts categories and items by size descending
+    let raw_items = vec![
+        JunkFileItem {
+            path: r"C:\Fake\small.tmp".into(),
+            category: "User Temp".into(),
+            size_bytes: 1_024,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: true,
+        },
+        JunkFileItem {
+            path: r"C:\Fake\shader.bin".into(),
+            category: "GPU Shader Cache".into(),
+            size_bytes: 8_000_000,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: false,
+        },
+        JunkFileItem {
+            path: r"C:\Fake\big_temp.dat".into(),
+            category: "User Temp".into(),
+            size_bytes: 2_500_000,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: true,
+        },
+        JunkFileItem {
+            path: r"C:\Fake\dump.dmp".into(),
+            category: "Crash Dumps".into(),
+            size_bytes: 500_000,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: true,
+        },
+    ];
+
+    let report = build_report_from_items(raw_items);
+    assert_eq!(report.total_files, 4);
+    assert_eq!(report.total_bytes, 1_024 + 8_000_000 + 2_500_000 + 500_000);
+    assert_eq!(report.items[0].size_bytes, 8_000_000);
+    assert_eq!(report.items[1].size_bytes, 2_500_000);
+    assert_eq!(report.items[3].size_bytes, 1_024);
+
+    assert_eq!(report.categories.len(), 3);
+    assert_eq!(report.categories[0].category, "GPU Shader Cache");
+    assert_eq!(report.categories[0].total_bytes, 8_000_000);
+    assert_eq!(report.categories[0].file_count, 1);
+    assert!(!report.categories[0].selected);
+
+    assert_eq!(report.categories[1].category, "User Temp");
+    assert_eq!(report.categories[1].total_bytes, 2_501_024);
+    assert_eq!(report.categories[1].file_count, 2);
+    assert!(report.categories[1].selected);
+    assert_eq!(report.categories[1].root_hint, r"%TEMP%");
+
+    assert_eq!(report.categories[2].category, "Crash Dumps");
+    assert_eq!(report.categories[2].total_bytes, 500_000);
+
+    // 2. Verify clean_junk_files_with_progress removes files + empty nested subdirs inside TempDir
+    //    while preserving unselected files and never deleting the root Temp folder.
+    let sandbox = TempDir::new().unwrap();
+    let keep_file = sandbox.path().join("keep_unselected.txt");
+    fs::write(&keep_file, b"keep-me").unwrap();
+
+    let nested_a = sandbox.path().join("sub_a");
+    let nested_b = nested_a.join("sub_b");
+    fs::create_dir_all(&nested_b).unwrap();
+    let f1 = nested_b.join("payload.bin");
+    let f2 = nested_a.join("stale.tmp");
+    fs::write(&f1, vec![0x42; 4096]).unwrap();
+    fs::write(&f2, vec![0x24; 2048]).unwrap();
+
+    let clean_items = vec![
+        JunkFileItem {
+            path: f1.to_string_lossy().to_string(),
+            category: "User Temp".into(),
+            size_bytes: 4096,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: true,
+        },
+        JunkFileItem {
+            path: f2.to_string_lossy().to_string(),
+            category: "User Temp".into(),
+            size_bytes: 2048,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: true,
+        },
+        JunkFileItem {
+            path: keep_file.to_string_lossy().to_string(),
+            category: "User Temp".into(),
+            size_bytes: 7,
+            last_modified: "2026-12-20 10:00".into(),
+            selected: false,
+        },
+    ];
+
+    let mut progress_updates = Vec::new();
+    let res = clean_junk_files_with_progress(&clean_items, false, false, |msg, pct| {
+        progress_updates.push((msg, pct));
+    });
+    assert!(res.success);
+    assert_eq!(res.items_processed, 2);
+    assert_eq!(res.items_failed, 0);
+    assert_eq!(res.bytes_freed, 6144);
+    assert!(!f1.exists());
+    assert!(!f2.exists());
+    assert!(!nested_b.exists(), "Empty nested temp subdir sub_b should be pruned");
+    assert!(!nested_a.exists(), "Empty parent temp subdir sub_a should be pruned");
+    assert!(keep_file.is_file(), "Unselected file must remain untouched");
+    assert!(std::env::temp_dir().is_dir(), "Root %TEMP% folder must never be removed");
+    assert!(!progress_updates.is_empty());
+    assert!((progress_updates.last().unwrap().1 - 100.0).abs() < f32::EPSILON);
+
+    // 3. Verify scan_junk_report scans custom extra_folders using custom_patterns while honoring exclusions
+    let iso_dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let f_bak = iso_dir.path().join("stale.bak");
+    let f_txt = iso_dir.path().join("notes.txt");
+    fs::write(&f_bak, vec![7u8; 777]).unwrap();
+    fs::write(&f_txt, vec![8u8; 888]).unwrap();
+
+    let host_exclusions = vec![
+        std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()),
+        std::env::temp_dir().to_string_lossy().to_string(),
+        std::env::var("LOCALAPPDATA").unwrap_or_default(),
+        std::env::var("PROGRAMDATA").unwrap_or_default(),
+        Path::new(&std::env::var("USERPROFILE").unwrap_or_default())
+            .join("Downloads")
+            .to_string_lossy()
+            .to_string(),
+    ];
+
+    let custom_report = scan_junk_report(
+        &["*.bak".into()],
+        &[iso_dir.path().to_path_buf()],
+        &host_exclusions,
+    );
+    assert_eq!(custom_report.total_files, 1);
+    assert_eq!(custom_report.total_bytes, 777);
+    assert_eq!(custom_report.categories.len(), 1);
+    assert_eq!(custom_report.categories[0].category, "Custom Folder");
+    assert!(custom_report.items[0].path.ends_with("stale.bak"));
+}
+
+#[test]
+fn test_remove_broken_entries_batch_skips_healthy_and_blocks_protected() {
+    let dir = TempDir::new().unwrap();
+    let store = AppDataStore::new(Some(dir.path().to_path_buf()));
+
+    let healthy = make_test_program(
+        "healthy-app",
+        "HealthyApp",
+        "1.0.0",
+        "Acme",
+        r"C:\Windows",
+        r"C:\Windows\regedit.exe",
+        "",
+        1024,
+        "HKCU",
+        true,
+    );
+
+    // 1. When no entries are marked broken, batch cleanup is a safe no-op
+    let (removed0, failed0, msg0) = remove_broken_entries_batch(&store, std::slice::from_ref(&healthy));
+    assert_eq!(removed0, 0);
+    assert_eq!(failed0, 0);
+    assert!(msg0.to_lowercase().contains("no broken"));
+
+    // 2. Broken entry pointing to a protected non-Uninstall registry key MUST be refused
+    let mut bad_broken = make_test_program(
+        "broken-protected",
+        "FakeBrokenSystem",
+        "1.0.0",
+        "Test",
+        r"C:\__GhostMissingDir__",
+        r"C:\__GhostMissingDir__\unins000.exe",
+        "",
+        0,
+        "HKLM",
+        true,
+    );
+    bad_broken.is_broken_entry = true;
+    bad_broken.registry_key_path = r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion".into();
+
+    let (removed1, failed1, msg1) = remove_broken_entries_batch(&store, &[healthy, bad_broken]);
+    assert_eq!(removed1, 0);
+    assert_eq!(failed1, 1);
+    assert!(msg1.contains("1 failed"));
+    assert!(store.load_history().is_empty(), "Refused entry must not pollute audit history");
 }
